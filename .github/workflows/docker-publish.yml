@@ -63,7 +63,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: luhcow/AionUi
-          ref: 73a6206820a8fe09576e4099fbd9a9f4580b3a45
+          ref: fa6175928b116623ceb2ea3dd051759c3371ce1f
           path: aionui
 
       - name: Setup Node.js
