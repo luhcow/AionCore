@@ -30,6 +30,15 @@ impl IChannelRepository for SqliteChannelRepository {
         Ok(rows)
     }
 
+    async fn list_enabled_plugin_owners(&self) -> Result<Vec<String>, DbError> {
+        let owners: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT owner_user_id FROM assistant_plugins WHERE enabled = 1 ORDER BY owner_user_id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(owners)
+    }
+
     async fn get_plugin(&self, owner_user_id: &str, id: &str) -> Result<Option<ChannelPluginRow>, DbError> {
         let row =
             sqlx::query_as::<_, ChannelPluginRow>("SELECT * FROM assistant_plugins WHERE owner_user_id = ? AND id = ?")

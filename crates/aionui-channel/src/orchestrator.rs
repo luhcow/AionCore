@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
+use aionui_api_types::ChatFileRef;
+use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use tokio::sync::mpsc;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::action::{ActionExecutor, MessageResult};
 use crate::message_service::ChannelMessageService;
@@ -22,6 +25,51 @@ pub struct ChannelOrchestrator {
     message_service: Arc<ChannelMessageService>,
     session_manager: Arc<SessionManager>,
     sender: Arc<dyn ChannelSender>,
+    /// Tracks `conversation_id`s that currently have an active `ChannelStreamRelay`.
+    active_relays: Arc<DashMap<String, ()>>,
+}
+
+/// RAII guard that removes a `conversation_id` from `active_relays` on drop
+/// (ensuring panics and early returns always clean up).
+#[derive(Debug)]
+struct ActiveRelayGuard {
+    active_relays: Arc<DashMap<String, ()>>,
+    conversation_id: String,
+}
+
+impl Drop for ActiveRelayGuard {
+    fn drop(&mut self) {
+        self.active_relays.remove(&self.conversation_id);
+    }
+}
+
+fn try_acquire_relay_guard(
+    active_relays: &Arc<DashMap<String, ()>>,
+    conversation_id: &str,
+) -> Option<ActiveRelayGuard> {
+    match active_relays.entry(conversation_id.to_owned()) {
+        Entry::Occupied(_) => None,
+        Entry::Vacant(slot) => {
+            slot.insert(());
+            Some(ActiveRelayGuard {
+                active_relays: Arc::clone(active_relays),
+                conversation_id: conversation_id.to_owned(),
+            })
+        }
+    }
+}
+
+/// Decides whether a stream relay should be spawned for a dispatched message,
+/// returning an RAII guard when a new relay should start.
+fn claim_relay_slot(
+    delivered_midturn: bool,
+    conversation_id: &str,
+    active_relays: &Arc<DashMap<String, ()>>,
+) -> Option<ActiveRelayGuard> {
+    if delivered_midturn {
+        return None;
+    }
+    try_acquire_relay_guard(active_relays, conversation_id)
 }
 
 impl ChannelOrchestrator {
@@ -36,6 +84,7 @@ impl ChannelOrchestrator {
             message_service,
             session_manager,
             sender,
+            active_relays: Arc::new(DashMap::new()),
         }
     }
 
@@ -67,6 +116,22 @@ impl ChannelOrchestrator {
         let chat_id = msg.chat_id.clone();
         let plugin_id = platform.to_string();
         let text = msg.content.text.clone();
+        let files: Vec<ChatFileRef> = msg
+            .content
+            .attachments
+            .as_ref()
+            .map(|atts| {
+                atts.iter()
+                    .filter_map(|att| {
+                        att.url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())
+                            .map(|path| ChatFileRef::Local { path: path.to_owned() })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let message_owner_user_id = msg
             .owner_user_id
             .clone()
@@ -76,6 +141,7 @@ impl ChannelOrchestrator {
         let msg_svc = Arc::clone(&self.message_service);
         let session_mgr = Arc::clone(&self.session_manager);
         let sender = Arc::clone(&self.sender);
+        let active_relays = Arc::clone(&self.active_relays);
 
         tokio::spawn(async move {
             match executor.handle_incoming_message(&msg).await {
@@ -95,10 +161,12 @@ impl ChannelOrchestrator {
                         &msg_svc,
                         &session_mgr,
                         &sender,
+                        &active_relays,
                         &owner_user_id,
                         &session_id,
                         conversation_id.as_deref(),
                         &text,
+                        files,
                         platform,
                         &plugin_id,
                         &chat_id,
@@ -158,10 +226,12 @@ async fn handle_dispatched(
     msg_svc: &Arc<ChannelMessageService>,
     session_mgr: &Arc<SessionManager>,
     sender: &Arc<dyn ChannelSender>,
+    active_relays: &Arc<DashMap<String, ()>>,
     owner_user_id: &str,
     session_id: &str,
     conversation_id: Option<&str>,
     text: &str,
+    files: Vec<ChatFileRef>,
     platform: crate::types::PluginType,
     plugin_id: &str,
     chat_id: &str,
@@ -178,7 +248,10 @@ async fn handle_dispatched(
         }
     };
 
-    let send_result = match msg_svc.send_to_agent(owner_user_id, &session, text, platform).await {
+    let send_result = match msg_svc
+        .send_to_agent_with_files(owner_user_id, &session, text, files, platform)
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             error!(error = %e, "failed to send to agent");
@@ -209,8 +282,29 @@ async fn handle_dispatched(
         warn!(error = %e, "failed to bind conversation to session");
     }
 
-    // Spawn stream relay if we got a subscription
+    // Spawn stream relay if we got a subscription, unless this message was
+    // delivered mid-turn or another relay is already active for the conversation.
+    if send_result.delivered_midturn {
+        debug!(
+            conversation_id = %send_result.conversation_id,
+            "skipping duplicate ChannelStreamRelay spawn: delivered mid-turn"
+        );
+        return;
+    }
+
     if let Some(rx) = send_result.stream_rx {
+        let Some(guard) = claim_relay_slot(
+            send_result.delivered_midturn,
+            &send_result.conversation_id,
+            active_relays,
+        ) else {
+            debug!(
+                conversation_id = %send_result.conversation_id,
+                "skipping duplicate ChannelStreamRelay spawn: relay already active"
+            );
+            return;
+        };
+
         let relay_config = RelayConfig {
             owner_user_id: owner_user_id.to_owned(),
             platform,
@@ -219,7 +313,10 @@ async fn handle_dispatched(
             throttle_ms: throttle_ms_for_platform(platform),
         };
         let relay = ChannelStreamRelay::new(relay_config, Arc::clone(sender));
-        tokio::spawn(relay.run(rx));
+        tokio::spawn(async move {
+            let _guard = guard;
+            relay.run(rx).await;
+        });
     } else {
         warn!(
             conversation_id = %send_result.conversation_id,
@@ -234,4 +331,53 @@ fn handle_confirm(call_id: &str, value: &str) {
     // so this path is rarely hit. When needed, we can add a
     // call_id→conversation_id lookup via IWorkerTaskManager.
     info!(call_id = %call_id, value = %value, "forwarding tool confirmation");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_guard_deduplicates_and_releases_on_drop() {
+        let active = Arc::new(DashMap::new());
+        let g1 = claim_relay_slot(false, "conv-1", &active);
+        assert!(g1.is_some());
+        assert!(active.contains_key("conv-1"));
+
+        // Second claim for same conversation must be rejected while active.
+        let g2 = claim_relay_slot(false, "conv-1", &active);
+        assert!(g2.is_none());
+
+        // Different conversation can still acquire its own relay.
+        let g3 = claim_relay_slot(false, "conv-2", &active);
+        assert!(g3.is_some());
+
+        drop(g1);
+        assert!(!active.contains_key("conv-1"));
+        assert!(active.contains_key("conv-2"));
+
+        // Can re-acquire after previous relay finishes.
+        let g4 = claim_relay_slot(false, "conv-1", &active);
+        assert!(g4.is_some());
+    }
+
+    #[test]
+    fn delivered_midturn_never_claims_relay_slot() {
+        let active = Arc::new(DashMap::new());
+        assert!(claim_relay_slot(true, "conv-1", &active).is_none());
+        assert!(!active.contains_key("conv-1"));
+    }
+
+    #[test]
+    fn relay_guard_cleans_up_on_panic() {
+        let active = Arc::new(DashMap::new());
+        let active_clone = Arc::clone(&active);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = claim_relay_slot(false, "conv-panic", &active_clone).unwrap();
+            assert!(active_clone.contains_key("conv-panic"));
+            panic!("simulated relay panic");
+        }));
+        assert!(result.is_err());
+        assert!(!active.contains_key("conv-panic"));
+    }
 }

@@ -528,6 +528,7 @@ dependencies = [
 name = "aionui-channel"
 version = "0.2.2"
 dependencies = [
+ "aes",
  "aionui-ai-agent",
  "aionui-api-types",
  "aionui-auth",
@@ -539,9 +540,14 @@ dependencies = [
  "async-trait",
  "axum",
  "base64",
+ "cipher",
  "dashmap",
  "futures-util",
  "getrandom 0.2.17",
+ "hex",
+ "http-body-util",
+ "md-5",
+ "mime_guess",
  "prost",
  "regex",
  "reqwest",
@@ -549,11 +555,14 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tokio-tungstenite 0.26.2",
+ "tower",
  "tracing",
  "uuid",
+ "wiremock",
 ]
 
 [[package]]

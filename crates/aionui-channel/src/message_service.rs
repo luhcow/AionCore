@@ -1,9 +1,10 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use aionui_ai_agent::{AgentStreamEvent, IWorkerTaskManager};
-use aionui_api_types::{AssistantConversationRequest, CreateConversationRequest, SendMessageRequest};
+use aionui_api_types::{AssistantConversationRequest, ChatFileRef, CreateConversationRequest, SendMessageRequest};
 use aionui_common::{AgentType, ConversationSource};
-use aionui_conversation::ConversationService;
+use aionui_conversation::{ConversationError, ConversationService};
 use aionui_db::models::AssistantSessionRow;
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
@@ -14,6 +15,12 @@ use crate::error::ChannelError;
 use crate::types::{ActionButton, OutgoingMessageType, PluginType, UnifiedOutgoingMessage};
 
 const DEPRECATED_AGENT_TYPE_MESSAGE: &str = "This agent type is no longer supported for new conversations.";
+
+const BUSY_RETRY_BACKOFF: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_millis(1000),
+    Duration::from_millis(2000),
+];
 
 /// Bridges channel messages to the conversation + AI agent layer.
 ///
@@ -58,6 +65,19 @@ impl ChannelMessageService {
         text: &str,
         platform: PluginType,
     ) -> Result<SendResult, ChannelError> {
+        self.send_to_agent_with_files(owner_user_id, session, text, vec![], platform)
+            .await
+    }
+
+    /// Sends a text message with optional local file attachments to the AI agent.
+    pub async fn send_to_agent_with_files(
+        &self,
+        owner_user_id: &str,
+        session: &AssistantSessionRow,
+        text: &str,
+        files: Vec<ChatFileRef>,
+        platform: PluginType,
+    ) -> Result<SendResult, ChannelError> {
         // Ensure conversation exists
         let conversation_id = match &session.conversation_id {
             Some(cid) => cid.clone(),
@@ -65,19 +85,6 @@ impl ChannelMessageService {
                 self.create_conversation_for_session(owner_user_id, session, platform)
                     .await?
             }
-        };
-
-        // Send message through ConversationService. `msg_id` is now
-        // server-generated inside the service; channel plugins that need to
-        // correlate the user message back to the conversation should use
-        // `conversation_id` + stream events instead of a client-provided id.
-        let req = SendMessageRequest {
-            content: text.to_owned(),
-            files: vec![],
-            // Channel traffic has no `@@` picker, so never any session refs.
-            sessions: vec![],
-            inject_skills: vec![],
-            hidden: false,
         };
 
         let user_id = owner_user_id;
@@ -100,21 +107,38 @@ impl ChannelMessageService {
                 ))
             })?;
 
-        self.conversation_svc
-            .send_message(user_id, &conversation_id, req, &self.task_manager)
-            .await
-            .map_err(|e| ChannelError::MessageSendFailed(e.to_string()))?;
+        let response = retry_on_busy(&BUSY_RETRY_BACKOFF, || {
+            let files = files.clone();
+            let text = text.to_owned();
+            let conversation_id = conversation_id.clone();
+            async move {
+                let req = SendMessageRequest {
+                    content: text,
+                    files,
+                    // Channel traffic has no `@@` picker, so never any session refs.
+                    sessions: vec![],
+                    inject_skills: vec![],
+                    hidden: false,
+                };
+                self.conversation_svc
+                    .send_message(user_id, &conversation_id, req, &self.task_manager)
+                    .await
+            }
+        })
+        .await?;
 
         info!(
             conversation_id = %conversation_id,
             session_id = %session.id,
             has_stream = true,
+            delivered_midturn = response.delivered_midturn,
             "message sent to agent"
         );
 
         Ok(SendResult {
             conversation_id,
             stream_rx: Some(stream_rx),
+            delivered_midturn: response.delivered_midturn,
         })
     }
 
@@ -357,6 +381,40 @@ pub struct SendResult {
     /// `None` when the agent task could not be found after sending
     /// (should not happen in normal flow).
     pub stream_rx: Option<broadcast::Receiver<AgentStreamEvent>>,
+    /// `true` when the message was delivered mid-turn into an active turn
+    /// (so an existing stream relay is already forwarding events for it).
+    pub delivered_midturn: bool,
+}
+
+fn is_busy_conversation_error(err: &ConversationError) -> bool {
+    matches!(
+        err,
+        ConversationError::Busy { .. } | ConversationError::RuntimeRestarting { .. }
+    )
+}
+
+async fn retry_on_busy<T, F, Fut>(backoffs: &[Duration], mut op: F) -> Result<T, ChannelError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, ConversationError>>,
+{
+    let mut attempt = 0usize;
+    loop {
+        match op().await {
+            Ok(val) => return Ok(val),
+            Err(err) if is_busy_conversation_error(&err) => {
+                if attempt < backoffs.len() {
+                    let delay = backoffs[attempt];
+                    attempt += 1;
+                    debug!(attempt, delay_ms = delay.as_millis(), error = %err, "agent busy, backing off before retry");
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Err(ChannelError::AgentBusy(err.to_string()));
+            }
+            Err(err) => return Err(ChannelError::MessageSendFailed(err.to_string())),
+        }
+    }
 }
 
 /// Actions derived from agent stream events.
@@ -734,5 +792,67 @@ mod tests {
     fn conv_name_non_acp_ignores_backend() {
         let name = channel_conversation_name(PluginType::Telegram, "aionrs", Some("claude"), Some("70880480"));
         assert_eq!(name, "tg-aionrs-70880480");
+    }
+
+    // ── retry_on_busy ────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn retry_on_busy_succeeds_after_transient_busy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let attempts = AtomicUsize::new(0);
+        let backoffs = [Duration::from_millis(1), Duration::from_millis(1)];
+
+        let res = retry_on_busy(&backoffs, || {
+            let cur = attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if cur < 2 {
+                    Err(ConversationError::Busy {
+                        reason: "turn active".into(),
+                    })
+                } else {
+                    Ok("ok")
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(res.unwrap(), "ok");
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn retry_on_busy_exhausted_returns_agent_busy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let attempts = AtomicUsize::new(0);
+        let backoffs = [Duration::from_millis(1), Duration::from_millis(1)];
+
+        let res: Result<(), ChannelError> = retry_on_busy(&backoffs, || {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                Err(ConversationError::Busy {
+                    reason: "still busy".into(),
+                })
+            }
+        })
+        .await;
+
+        assert!(matches!(res, Err(ChannelError::AgentBusy(_))));
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn retry_on_busy_does_not_retry_non_busy_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let attempts = AtomicUsize::new(0);
+        let backoffs = [Duration::from_millis(1), Duration::from_millis(1)];
+
+        let res: Result<(), ChannelError> = retry_on_busy(&backoffs, || {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async move { Err(ConversationError::NotFound { id: "c1".into() }) }
+        })
+        .await;
+
+        assert!(matches!(res, Err(ChannelError::MessageSendFailed(_))));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 }

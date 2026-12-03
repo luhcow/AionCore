@@ -5,19 +5,20 @@ use std::sync::Arc;
 use axum::Router;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Json, Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post, put};
 use tracing::warn;
 
+use aionui_ai_agent::{RuntimeTokenScope, RuntimeTokenService, TEAM_RUNTIME_TOKEN_SESSION_GENERATION};
 use aionui_api_types::{
     ApiResponse, ApprovePairingRequest, BridgeResponse, ChannelAssistantSettingRequest, ChannelDefaultModelSetting,
-    ChannelPlatformSettingsResponse, ChannelSessionResponse, ChannelUserResponse, DisablePluginRequest,
-    EnablePluginRequest, PairingRequestResponse, PluginStatusResponse, RejectPairingRequest, RevokeUserRequest,
-    SyncChannelSettingsRequest, TestPluginRequest, TestPluginResponse,
+    ChannelPlatformSettingsResponse, ChannelSendRequest, ChannelSendResponse, ChannelSessionResponse,
+    ChannelUserResponse, DisablePluginRequest, EnablePluginRequest, PairingRequestResponse, PluginStatusResponse,
+    RejectPairingRequest, RevokeUserRequest, SyncChannelSettingsRequest, TestPluginRequest, TestPluginResponse,
 };
 use aionui_auth::CurrentUser;
 use aionui_common::ApiError;
-use aionui_db::{DbError, IChannelRepository};
+use aionui_db::{DbError, IChannelRepository, IUserRepository};
 use aionui_extension::{ExtensionRegistry, ResolvedChannelPlugin};
 use serde::Serialize;
 
@@ -26,7 +27,11 @@ use crate::error::ChannelError;
 use crate::manager::{ChannelManager, PluginFactory};
 use crate::pairing::PairingService;
 use crate::session::SessionManager;
-use crate::types::{PluginConfig, PluginConfigOptions, PluginCredentials, PluginType};
+use crate::types::{
+    OutgoingMessageType, PluginConfig, PluginConfigOptions, PluginCredentials, PluginType, UnifiedOutgoingMessage,
+};
+
+const MAX_CHANNEL_SEND_FILE_BYTES: u64 = 20 * 1024 * 1024;
 
 use std::collections::HashMap;
 
@@ -44,6 +49,8 @@ pub struct ChannelRouterState {
     pub plugin_factory: Arc<PluginFactory>,
     pub settings_service: Arc<ChannelSettingsService>,
     pub extension_registry: ExtensionRegistry,
+    pub user_repo: Arc<dyn IUserRepository>,
+    pub runtime_token_service: Arc<RuntimeTokenService>,
 }
 
 fn db_error_to_api_error(err: DbError) -> ApiError {
@@ -76,7 +83,15 @@ impl From<ChannelError> for ApiError {
             ChannelError::EncryptionFailed(msg) => ApiError::Internal(msg),
             ChannelError::DecryptionFailed(msg) => ApiError::Internal(msg),
             ChannelError::PlatformApi(msg) => ApiError::BadGateway(msg),
+            ChannelError::MessageSendFailed(msg) if msg.starts_with("WEIXIN_CONTEXT_TOKEN_EXPIRED") => ApiError::coded(
+                StatusCode::CONFLICT,
+                "WEIXIN_CONTEXT_TOKEN_EXPIRED",
+                "WeChat context token is missing or expired. Please send any WeChat message first to activate or refresh the conversation context.",
+                None,
+            ),
             ChannelError::MessageSendFailed(msg) => ApiError::Internal(msg),
+            ChannelError::AgentBusy(msg) => ApiError::Conflict(msg),
+            ChannelError::RateLimited(_) => ApiError::RateLimited,
             ChannelError::Database(db_err) => db_error_to_api_error(db_err),
             ChannelError::Json(e) => ApiError::Internal(format!("JSON error: {e}")),
         }
@@ -106,6 +121,8 @@ pub fn channel_routes(state: ChannelRouterState) -> Router {
         .route("/api/channel/users/revoke", post(revoke_user))
         // Session management
         .route("/api/channel/sessions", get(get_active_sessions))
+        // Proactive outbound send
+        .route("/api/channel/send", post(send_channel_message))
         // Settings sync
         .route("/api/channel/settings/{platform}", get(get_channel_settings))
         .route(
@@ -127,6 +144,16 @@ pub fn channel_routes(state: ChannelRouterState) -> Router {
 pub fn weixin_login_route(state: ChannelRouterState) -> Router {
     Router::new()
         .route("/api/channel/weixin/login", get(weixin_login_sse))
+        .with_state(state)
+}
+
+/// Build the runtime channel router for agent helper CLI calls (`/api/runtime/channel/*`).
+///
+/// Authenticates on `x-aionui-user-id`, `x-aionui-conversation-id`, and
+/// `x-aionui-runtime-token` instead of user session middleware.
+pub fn channel_runtime_routes(state: ChannelRouterState) -> Router {
+    Router::new()
+        .route("/api/runtime/channel/send", post(send_channel_message_runtime))
         .with_state(state)
 }
 
@@ -679,6 +706,267 @@ async fn sync_channel_settings(
 }
 
 // ---------------------------------------------------------------------------
+// Proactive outbound send handler
+// ---------------------------------------------------------------------------
+
+async fn validate_local_media_file(path: &str, kind: &str) -> Result<(), ApiError> {
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("Invalid {kind} path '{path}': {e}")))?;
+    if !meta.is_file() {
+        return Err(ApiError::BadRequest(format!(
+            "{kind} path is not a regular file: '{path}'"
+        )));
+    }
+    if meta.len() == 0 {
+        return Err(ApiError::BadRequest(format!("{kind} file is empty: '{path}'")));
+    }
+    if meta.len() > MAX_CHANNEL_SEND_FILE_BYTES {
+        return Err(ApiError::BadRequest(format!(
+            "{kind} file exceeds 20MB maximum size ({} bytes)",
+            meta.len()
+        )));
+    }
+    tokio::fs::File::open(path)
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("{kind} file is not readable: {e}")))?;
+    Ok(())
+}
+
+async fn resolve_fallback_chat_id(
+    state: &ChannelRouterState,
+    owner_user_id: &str,
+    platform: PluginType,
+) -> Result<String, ApiError> {
+    let platform_str = platform.to_string();
+    let users = state
+        .repo
+        .get_all_users(owner_user_id)
+        .await
+        .map_err(db_error_to_api_error)?;
+    let platform_user_ids: std::collections::HashSet<String> = users
+        .into_iter()
+        .filter(|u| u.platform_type == platform_str)
+        .map(|u| u.id)
+        .collect();
+
+    if platform_user_ids.is_empty() {
+        return Err(ApiError::NotFound(format!(
+            "No active channel session found for {platform_str}; please provide chat_id"
+        )));
+    }
+
+    let sessions = state
+        .repo
+        .get_all_sessions(owner_user_id)
+        .await
+        .map_err(db_error_to_api_error)?;
+
+    sessions
+        .into_iter()
+        .filter(|s| platform_user_ids.contains(&s.user_id))
+        .filter_map(|s| {
+            let cid = s.chat_id?.trim().to_owned();
+            if cid.is_empty() {
+                None
+            } else {
+                Some((s.last_activity, cid))
+            }
+        })
+        .max_by_key(|(ts, _)| *ts)
+        .map(|(_, cid)| cid)
+        .ok_or_else(|| {
+            ApiError::NotFound(format!(
+                "No active channel session found for {platform_str}; please provide chat_id"
+            ))
+        })
+}
+
+const HEADER_USER_ID: &str = "x-aionui-user-id";
+const HEADER_CONVERSATION_ID: &str = "x-aionui-conversation-id";
+const HEADER_RUNTIME_TOKEN: &str = "x-aionui-runtime-token";
+
+fn required_runtime_header(headers: &HeaderMap, name: &'static str) -> Result<String, ApiError> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| ApiError::Unauthorized("runtime auth failed".into()))
+}
+
+fn authenticate_runtime_caller(state: &ChannelRouterState, headers: &HeaderMap) -> Result<String, ApiError> {
+    let user_id = required_runtime_header(headers, HEADER_USER_ID)?;
+    let conversation_id = required_runtime_header(headers, HEADER_CONVERSATION_ID)?;
+    let token = required_runtime_header(headers, HEADER_RUNTIME_TOKEN)?;
+    state
+        .runtime_token_service
+        .validate(
+            Some(&token),
+            &user_id,
+            &conversation_id,
+            RuntimeTokenScope::ConversationHelper,
+            TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
+        )
+        .map_err(|_| ApiError::Unauthorized("runtime auth failed".into()))?;
+    Ok(user_id)
+}
+
+fn high_trust_collab_enabled() -> bool {
+    std::env::var("AIONUI_HIGH_TRUST_COLLAB")
+        .map(|v| {
+            let trimmed = v.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false)
+}
+
+async fn resolve_target_owner_user_id(
+    state: &ChannelRouterState,
+    caller_user_id: &str,
+    to: Option<&str>,
+) -> Result<String, ApiError> {
+    let Some(target) = to.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(caller_user_id.to_owned());
+    };
+    if target.eq_ignore_ascii_case("current") {
+        return Ok(caller_user_id.to_owned());
+    }
+    if !high_trust_collab_enabled() {
+        return Err(ApiError::coded(
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            "Cross-user channel send requires AIONUI_HIGH_TRUST_COLLAB=1",
+            None,
+        ));
+    }
+    let users = state.user_repo.list_users().await.map_err(db_error_to_api_error)?;
+    let matched = users.into_iter().find(|u| {
+        u.id == target
+            || u.username
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(target))
+    });
+    matched
+        .map(|u| u.id)
+        .ok_or_else(|| ApiError::NotFound(format!("Target user not found: {target}")))
+}
+
+async fn send_channel_message_inner(
+    state: &ChannelRouterState,
+    caller_user_id: &str,
+    req: ChannelSendRequest,
+) -> Result<ChannelSendResponse, ApiError> {
+    let platform = PluginType::from_str_opt(req.platform.trim())
+        .ok_or_else(|| ApiError::BadRequest(format!("Invalid platform: {}", req.platform)))?;
+
+    let text = req.text.filter(|t| !t.trim().is_empty());
+    let image_path = req
+        .image_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let file_path = req
+        .file_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    if text.is_none() && image_path.is_none() && file_path.is_none() {
+        return Err(ApiError::BadRequest(
+            "At least one of text, image_path, or file_path must be provided".into(),
+        ));
+    }
+
+    if let Some(ref p) = image_path {
+        validate_local_media_file(p, "image_path").await?;
+    }
+    if let Some(ref p) = file_path {
+        validate_local_media_file(p, "file_path").await?;
+    }
+
+    let target_owner_user_id = resolve_target_owner_user_id(state, caller_user_id, req.to.as_deref()).await?;
+
+    let chat_id = match req.chat_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(cid) => cid.to_owned(),
+        None => resolve_fallback_chat_id(state, &target_owner_user_id, platform).await?,
+    };
+
+    let platform_str = platform.to_string();
+    state
+        .manager
+        .check_push_rate_limit(&target_owner_user_id, &platform_str)?;
+
+    let message_type = if image_path.is_some() {
+        OutgoingMessageType::Image
+    } else if file_path.is_some() {
+        OutgoingMessageType::File
+    } else {
+        OutgoingMessageType::Text
+    };
+    let file_name = file_path.as_deref().and_then(|p| {
+        std::path::Path::new(p)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(String::from)
+    });
+
+    let outgoing = UnifiedOutgoingMessage {
+        message_type,
+        text,
+        parse_mode: None,
+        buttons: None,
+        keyboard: None,
+        image_url: image_path,
+        file_url: file_path,
+        file_name,
+        media_actions: None,
+        reply_to_message_id: None,
+        silent: None,
+    };
+
+    let msg_id = state
+        .manager
+        .send_message(&target_owner_user_id, &platform_str, &chat_id, outgoing)
+        .await?;
+
+    Ok(ChannelSendResponse {
+        success: true,
+        platform: platform_str,
+        chat_id,
+        message_id: (!msg_id.is_empty()).then_some(msg_id),
+    })
+}
+
+/// `POST /api/channel/send` — proactively send a text, image, or file message
+/// to a channel user owned by the authenticated user (or another user under high-trust collab).
+async fn send_channel_message(
+    State(state): State<ChannelRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    body: Result<Json<ChannelSendRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<ChannelSendResponse>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    let resp = send_channel_message_inner(&state, &user.id, req).await?;
+    Ok(Json(ApiResponse::ok(resp)))
+}
+
+/// `POST /api/runtime/channel/send` — agent helper runtime route authenticated
+/// via `x-aionui-user-id`, `x-aionui-conversation-id`, and `x-aionui-runtime-token`.
+async fn send_channel_message_runtime(
+    State(state): State<ChannelRouterState>,
+    headers: HeaderMap,
+    body: Result<Json<ChannelSendRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<ChannelSendResponse>>, ApiError> {
+    let caller_user_id = authenticate_runtime_caller(&state, &headers)?;
+    let Json(req) = body.map_err(ApiError::from)?;
+    let resp = send_channel_message_inner(&state, &caller_user_id, req).await?;
+    Ok(Json(ApiResponse::ok(resp)))
+}
+
+// ---------------------------------------------------------------------------
 // WeChat login SSE handler
 // ---------------------------------------------------------------------------
 
@@ -1036,5 +1324,584 @@ mod tests {
         let config = build_test_config(&req);
         assert_eq!(config.credentials.bot_token.as_deref(), Some("bot_token_xyz"));
         assert_eq!(config.credentials.account_id.as_deref(), Some("account_abc"));
+    }
+
+    // ── POST /api/channel/send tests ──────────────────────────────────
+
+    struct MockSendPlugin {
+        status: crate::types::PluginStatus,
+        sent: Arc<std::sync::Mutex<Vec<(String, UnifiedOutgoingMessage)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::plugin::ChannelPlugin for MockSendPlugin {
+        async fn initialize(
+            &mut self,
+            _config: PluginConfig,
+            _callbacks: crate::plugin::PluginCallbacks,
+        ) -> Result<(), ChannelError> {
+            self.status = crate::types::PluginStatus::Ready;
+            Ok(())
+        }
+        async fn start(&mut self) -> Result<(), ChannelError> {
+            self.status = crate::types::PluginStatus::Running;
+            Ok(())
+        }
+        async fn stop(&mut self) -> Result<(), ChannelError> {
+            self.status = crate::types::PluginStatus::Stopped;
+            Ok(())
+        }
+        async fn send_message(&self, chat_id: &str, message: UnifiedOutgoingMessage) -> Result<String, ChannelError> {
+            self.sent.lock().unwrap().push((chat_id.to_owned(), message));
+            Ok("sent_1".to_owned())
+        }
+        async fn edit_message(
+            &self,
+            _chat_id: &str,
+            _message_id: &str,
+            _message: UnifiedOutgoingMessage,
+        ) -> Result<(), ChannelError> {
+            Ok(())
+        }
+        fn active_user_count(&self) -> usize {
+            0
+        }
+        fn bot_info(&self) -> Option<&crate::types::BotInfo> {
+            None
+        }
+        fn plugin_type(&self) -> PluginType {
+            PluginType::Weixin
+        }
+        fn status(&self) -> crate::types::PluginStatus {
+            self.status
+        }
+        fn last_error(&self) -> Option<&str> {
+            None
+        }
+    }
+
+    async fn build_test_router_state() -> (
+        ChannelRouterState,
+        Arc<std::sync::Mutex<Vec<(String, UnifiedOutgoingMessage)>>>,
+        tempfile::TempDir,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = aionui_db::init_database_memory().await.unwrap();
+        let pool = db.pool().clone();
+        std::mem::forget(db);
+        let repo: Arc<dyn IChannelRepository> = Arc::new(aionui_db::SqliteChannelRepository::new(pool.clone()));
+        let pref_repo: Arc<dyn aionui_db::IClientPreferenceRepository> =
+            Arc::new(aionui_db::SqliteClientPreferenceRepository::new(pool.clone()));
+        let user_repo: Arc<dyn IUserRepository> = Arc::new(aionui_db::SqliteUserRepository::new(pool));
+        let runtime_token_service = Arc::new(RuntimeTokenService::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(16));
+        let (msg_tx, _msg_rx) = tokio::sync::mpsc::channel(16);
+        let (confirm_tx, _confirm_rx) = tokio::sync::mpsc::channel(16);
+
+        let manager = Arc::new(ChannelManager::new(
+            repo.clone(),
+            bus.clone(),
+            [0x11; 32],
+            msg_tx,
+            confirm_tx,
+        ));
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent_clone = Arc::clone(&sent);
+        let factory: Arc<PluginFactory> = Arc::new(Box::new(move |pt| {
+            if pt == PluginType::Weixin {
+                Some(Box::new(MockSendPlugin {
+                    status: crate::types::PluginStatus::Created,
+                    sent: Arc::clone(&sent_clone),
+                }))
+            } else {
+                None
+            }
+        }));
+        let state_store = aionui_extension::ExtensionStateStore::new(tmp.path().join("ext.json"));
+        let extension_registry = aionui_extension::ExtensionRegistry::new(state_store, bus.clone(), "1.0.0".into());
+
+        let state = ChannelRouterState {
+            manager,
+            pairing_service: Arc::new(PairingService::new(repo.clone(), bus)),
+            session_manager: Arc::new(SessionManager::new(repo.clone())),
+            repo,
+            plugin_factory: factory,
+            settings_service: Arc::new(ChannelSettingsService::new(pref_repo)),
+            extension_registry,
+            user_repo,
+            runtime_token_service,
+        };
+        (state, sent, tmp)
+    }
+
+    fn test_current_user(id: &str) -> CurrentUser {
+        CurrentUser {
+            id: id.to_owned(),
+            username: "tester".to_owned(),
+            user_type: aionui_db::UserType::Local,
+            status: aionui_db::UserStatus::Active,
+        }
+    }
+
+    async fn call_channel_send(
+        state: ChannelRouterState,
+        user_id: &str,
+        body: serde_json::Value,
+    ) -> axum::response::Response {
+        use tower::ServiceExt;
+        let app = channel_routes(state).layer(Extension(test_current_user(user_id)));
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/channel/send")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        app.oneshot(req).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn channel_send_validates_payload_and_file_limits() {
+        let (state, _sent, tmp) = build_test_router_state().await;
+
+        // Empty content -> 400
+        let resp = call_channel_send(
+            state.clone(),
+            "user_a",
+            serde_json::json!({ "platform": "weixin", "chat_id": "c1" }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Invalid platform -> 400
+        let resp = call_channel_send(
+            state.clone(),
+            "user_a",
+            serde_json::json!({ "platform": "icq", "chat_id": "c1", "text": "hi" }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Nonexistent image_path -> 400
+        let resp = call_channel_send(
+            state.clone(),
+            "user_a",
+            serde_json::json!({
+                "platform": "weixin",
+                "chat_id": "c1",
+                "image_path": "/nonexistent/path/missing.png"
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // >20MB file -> 400
+        let big_path = tmp.path().join("too_big.bin");
+        let f = std::fs::File::create(&big_path).unwrap();
+        f.set_len(MAX_CHANNEL_SEND_FILE_BYTES + 1).unwrap();
+        let resp = call_channel_send(
+            state,
+            "user_a",
+            serde_json::json!({
+                "platform": "weixin",
+                "chat_id": "c1",
+                "file_path": big_path.to_string_lossy()
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn channel_send_resolves_fallback_chat_id_and_enforces_rate_limit() {
+        let (state, sent, tmp) = build_test_router_state().await;
+        let owner = "system_default_user";
+
+        // Enable mock weixin plugin for user_a
+        state
+            .manager
+            .enable_plugin(
+                owner,
+                "weixin",
+                &serde_json::json!({ "credentials": { "botToken": "t", "accountId": "a" } }),
+                state.plugin_factory.as_ref(),
+            )
+            .await
+            .unwrap();
+
+        // Create authorized user + two sessions; newest chat_id should win fallback
+        state
+            .repo
+            .create_user(
+                owner,
+                &aionui_db::models::AssistantUserRow {
+                    id: "au_1".into(),
+                    owner_user_id: owner.into(),
+                    platform_user_id: "wx_1".into(),
+                    platform_type: "weixin".into(),
+                    display_name: Some("Alice".into()),
+                    authorized_at: 100,
+                    last_active: Some(200),
+                    session_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .repo
+            .get_or_create_session(
+                owner,
+                "au_1",
+                "old_chat@im.wechat",
+                &aionui_db::models::AssistantSessionRow {
+                    id: "s1".into(),
+                    user_id: "au_1".into(),
+                    agent_type: "acp".into(),
+                    conversation_id: None,
+                    workspace: None,
+                    chat_id: Some("old_chat@im.wechat".into()),
+                    created_at: 100,
+                    last_activity: 100,
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .repo
+            .get_or_create_session(
+                owner,
+                "au_1",
+                "latest_chat@im.wechat",
+                &aionui_db::models::AssistantSessionRow {
+                    id: "s2".into(),
+                    user_id: "au_1".into(),
+                    agent_type: "acp".into(),
+                    conversation_id: None,
+                    workspace: None,
+                    chat_id: Some("latest_chat@im.wechat".into()),
+                    created_at: 200,
+                    last_activity: 900,
+                },
+            )
+            .await
+            .unwrap();
+
+        let img_path = tmp.path().join("ok.png");
+        std::fs::write(&img_path, b"png").unwrap();
+
+        // Omitting chat_id falls back to latest_chat@im.wechat
+        let resp = call_channel_send(
+            state.clone(),
+            owner,
+            serde_json::json!({
+                "platform": "weixin",
+                "text": "hello",
+                "image_path": img_path.to_string_lossy()
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        {
+            let guard = sent.lock().unwrap();
+            assert_eq!(guard.len(), 1);
+            assert_eq!(guard[0].0, "latest_chat@im.wechat");
+            assert_eq!(guard[0].1.text.as_deref(), Some("hello"));
+            assert_eq!(
+                guard[0].1.image_url.as_deref(),
+                Some(img_path.to_string_lossy().as_ref())
+            );
+        }
+
+        // Exhaust remaining 9 tokens of the 10-msg burst, then 11th must return 429
+        for _ in 0..9 {
+            let r = call_channel_send(
+                state.clone(),
+                owner,
+                serde_json::json!({ "platform": "weixin", "chat_id": "latest_chat@im.wechat", "text": "ping" }),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+        let rate_limited = call_channel_send(
+            state,
+            owner,
+            serde_json::json!({ "platform": "weixin", "chat_id": "latest_chat@im.wechat", "text": "ping" }),
+        )
+        .await;
+        assert_eq!(rate_limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    static HIGH_TRUST_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn response_json(resp: axum::response::Response) -> serde_json::Value {
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn call_runtime_channel_send(
+        state: ChannelRouterState,
+        user_id: Option<&str>,
+        conversation_id: Option<&str>,
+        token: Option<&str>,
+        body: serde_json::Value,
+    ) -> axum::response::Response {
+        use tower::ServiceExt;
+        let app = channel_runtime_routes(state);
+        let mut builder = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/runtime/channel/send")
+            .header("content-type", "application/json");
+        if let Some(u) = user_id {
+            builder = builder.header(HEADER_USER_ID, u);
+        }
+        if let Some(c) = conversation_id {
+            builder = builder.header(HEADER_CONVERSATION_ID, c);
+        }
+        if let Some(t) = token {
+            builder = builder.header(HEADER_RUNTIME_TOKEN, t);
+        }
+        let req = builder.body(axum::body::Body::from(body.to_string())).unwrap();
+        app.oneshot(req).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn runtime_channel_send_validates_runtime_token() {
+        let (state, _sent, _tmp) = build_test_router_state().await;
+
+        // Missing headers -> 401
+        let resp = call_runtime_channel_send(
+            state.clone(),
+            None,
+            None,
+            None,
+            serde_json::json!({ "platform": "weixin", "chat_id": "c1", "text": "hi" }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong token -> 401
+        let resp = call_runtime_channel_send(
+            state.clone(),
+            Some("user_a"),
+            Some("conv_1"),
+            Some("bad-token"),
+            serde_json::json!({ "platform": "weixin", "chat_id": "c1", "text": "hi" }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong scope (TeamContext instead of ConversationHelper) -> 401
+        let wrong_scope = state
+            .runtime_token_service
+            .issue(
+                "user_a",
+                "conv_1",
+                TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
+                [RuntimeTokenScope::TeamContext],
+            )
+            .token;
+        let resp = call_runtime_channel_send(
+            state,
+            Some("user_a"),
+            Some("conv_1"),
+            Some(&wrong_scope),
+            serde_json::json!({ "platform": "weixin", "chat_id": "c1", "text": "hi" }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn runtime_channel_send_to_current_targets_caller() {
+        let (state, sent, _tmp) = build_test_router_state().await;
+        let caller = state.user_repo.create_user("user_current", "hash").await.unwrap().id;
+        state
+            .manager
+            .enable_plugin(
+                &caller,
+                "weixin",
+                &serde_json::json!({ "credentials": { "botToken": "t", "accountId": "a" } }),
+                state.plugin_factory.as_ref(),
+            )
+            .await
+            .unwrap();
+
+        let token = state
+            .runtime_token_service
+            .issue(
+                &caller,
+                "conv_1",
+                TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
+                [RuntimeTokenScope::ConversationHelper],
+            )
+            .token;
+
+        let resp = call_runtime_channel_send(
+            state,
+            Some(&caller),
+            Some("conv_1"),
+            Some(&token),
+            serde_json::json!({
+                "platform": "weixin",
+                "to": "CURRENT",
+                "chat_id": "chat_cur@im.wechat",
+                "text": "hello self"
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = response_json(resp).await;
+        assert_eq!(body["success"], true);
+        assert_eq!(body["data"]["chat_id"], "chat_cur@im.wechat");
+        let guard = sent.lock().unwrap();
+        assert_eq!(guard.len(), 1);
+        assert_eq!(guard[0].0, "chat_cur@im.wechat");
+        assert_eq!(guard[0].1.text.as_deref(), Some("hello self"));
+    }
+
+    #[tokio::test]
+    async fn runtime_channel_send_cross_user_respects_high_trust_collab_env() {
+        let _env_guard = HIGH_TRUST_ENV_LOCK.lock().await;
+        let prev = std::env::var("AIONUI_HIGH_TRUST_COLLAB").ok();
+        unsafe { std::env::remove_var("AIONUI_HIGH_TRUST_COLLAB") };
+
+        let (state, sent, _tmp) = build_test_router_state().await;
+        let caller = state.user_repo.create_user("caller_alice", "hash_a").await.unwrap();
+        let target = state.user_repo.create_user("bob", "hash_b").await.unwrap();
+
+        state
+            .manager
+            .enable_plugin(
+                &target.id,
+                "weixin",
+                &serde_json::json!({ "credentials": { "botToken": "t", "accountId": "a" } }),
+                state.plugin_factory.as_ref(),
+            )
+            .await
+            .unwrap();
+        state
+            .repo
+            .create_user(
+                &target.id,
+                &aionui_db::models::AssistantUserRow {
+                    id: "au_target".into(),
+                    owner_user_id: target.id.clone(),
+                    platform_user_id: "wx_target".into(),
+                    platform_type: "weixin".into(),
+                    display_name: Some("Bob".into()),
+                    authorized_at: 100,
+                    last_active: Some(200),
+                    session_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .repo
+            .get_or_create_session(
+                &target.id,
+                "au_target",
+                "bob_chat@im.wechat",
+                &aionui_db::models::AssistantSessionRow {
+                    id: "s_target".into(),
+                    user_id: "au_target".into(),
+                    agent_type: "acp".into(),
+                    conversation_id: None,
+                    workspace: None,
+                    chat_id: Some("bob_chat@im.wechat".into()),
+                    created_at: 100,
+                    last_activity: 500,
+                },
+            )
+            .await
+            .unwrap();
+
+        let token = state
+            .runtime_token_service
+            .issue(
+                &caller.id,
+                "conv_1",
+                TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
+                [RuntimeTokenScope::ConversationHelper],
+            )
+            .token;
+
+        // 1. Disabled -> 403 Forbidden
+        let resp = call_runtime_channel_send(
+            state.clone(),
+            Some(&caller.id),
+            Some("conv_1"),
+            Some(&token),
+            serde_json::json!({
+                "platform": "weixin",
+                "to": "bob",
+                "text": "cross user ping"
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let err_body = response_json(resp).await;
+        assert_eq!(err_body["code"], "FORBIDDEN");
+        assert!(
+            err_body["error"]
+                .as_str()
+                .unwrap()
+                .contains("AIONUI_HIGH_TRUST_COLLAB=1")
+        );
+
+        // 2. Enabled -> resolves bob (case-insensitive) and sends to target's chat
+        unsafe { std::env::set_var("AIONUI_HIGH_TRUST_COLLAB", "1") };
+        let resp = call_runtime_channel_send(
+            state.clone(),
+            Some(&caller.id),
+            Some("conv_1"),
+            Some(&token),
+            serde_json::json!({
+                "platform": "weixin",
+                "to": "Bob",
+                "text": "cross user ping"
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ok_body = response_json(resp).await;
+        assert_eq!(ok_body["data"]["chat_id"], "bob_chat@im.wechat");
+        {
+            let guard = sent.lock().unwrap();
+            assert_eq!(guard.len(), 1);
+            assert_eq!(guard[0].0, "bob_chat@im.wechat");
+        }
+
+        // 3. Unknown user -> 404 NotFound
+        let resp = call_runtime_channel_send(
+            state,
+            Some(&caller.id),
+            Some("conv_1"),
+            Some(&token),
+            serde_json::json!({
+                "platform": "weixin",
+                "to": "nobody_user",
+                "text": "hi"
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var("AIONUI_HIGH_TRUST_COLLAB", v) },
+            None => unsafe { std::env::remove_var("AIONUI_HIGH_TRUST_COLLAB") },
+        }
+    }
+
+    #[test]
+    fn weixin_context_token_expired_maps_to_coded_api_error() {
+        let api_err = ApiError::from(ChannelError::MessageSendFailed(
+            "WEIXIN_CONTEXT_TOKEN_EXPIRED: no cached context_token".into(),
+        ));
+        assert_eq!(api_err.status_code(), StatusCode::CONFLICT);
+        assert_eq!(api_err.error_code(), "WEIXIN_CONTEXT_TOKEN_EXPIRED");
+        assert!(api_err.public_message().contains("WeChat"));
     }
 }

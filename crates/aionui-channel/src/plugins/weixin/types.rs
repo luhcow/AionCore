@@ -5,11 +5,19 @@ use serde::{Deserialize, Serialize};
 // ---------------------------------------------------------------------------
 
 pub(crate) const ITEM_TYPE_TEXT: i32 = 1;
-#[allow(dead_code)]
 pub(crate) const ITEM_TYPE_IMAGE: i32 = 2;
 pub(crate) const ITEM_TYPE_VOICE: i32 = 3;
-#[allow(dead_code)]
 pub(crate) const ITEM_TYPE_FILE: i32 = 4;
+#[allow(dead_code)]
+pub(crate) const ITEM_TYPE_VIDEO: i32 = 5;
+
+pub(crate) const UPLOAD_MEDIA_IMAGE: i32 = 1;
+#[allow(dead_code)]
+pub(crate) const UPLOAD_MEDIA_VIDEO: i32 = 2;
+pub(crate) const UPLOAD_MEDIA_FILE: i32 = 3;
+
+pub(crate) const TYPING_STATUS_START: i32 = 1;
+pub(crate) const TYPING_STATUS_STOP: i32 = 2;
 
 // ---------------------------------------------------------------------------
 // ILinkResponse wrapper (kept for QR code endpoints that may use it)
@@ -106,6 +114,19 @@ pub(crate) struct WeixinRawItem {
     pub image_item: Option<MediaItemData>,
     #[serde(default)]
     pub file_item: Option<MediaItemData>,
+    #[serde(default)]
+    pub video_item: Option<MediaItemData>,
+    #[serde(default)]
+    pub ref_msg: Option<RefMessage>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct RefMessage {
+    #[serde(default)]
+    pub message_item: Option<Box<WeixinRawItem>>,
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -115,9 +136,14 @@ pub(crate) struct TextItem {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[allow(dead_code)]
 pub(crate) struct VoiceItem {
     #[serde(default)]
+    pub media: Option<MediaEncryptInfo>,
+    #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
+    pub encode_type: Option<i32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -126,9 +152,13 @@ pub(crate) struct MediaItemData {
     #[serde(default)]
     pub media: Option<MediaEncryptInfo>,
     #[serde(default)]
+    pub thumb_media: Option<MediaEncryptInfo>,
+    #[serde(default)]
     pub aeskey: Option<String>,
     #[serde(default)]
     pub file_name: Option<String>,
+    #[serde(default)]
+    pub mid_size: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -138,6 +168,8 @@ pub(crate) struct MediaEncryptInfo {
     pub encrypt_query_param: Option<String>,
     #[serde(default)]
     pub aes_key: Option<String>,
+    #[serde(default)]
+    pub encrypt_type: Option<i32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -161,17 +193,119 @@ pub(crate) struct SendMessageMsg {
     pub context_token: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub(crate) struct SendMessageItem {
     #[serde(rename = "type")]
     pub item_type: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_item: Option<SendTextItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_item: Option<SendImageItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_item: Option<SendFileItem>,
 }
 
 #[derive(Debug, Serialize)]
 pub(crate) struct SendTextItem {
     pub text: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct SendCdnMedia {
+    pub encrypt_query_param: String,
+    pub aes_key: String,
+    pub encrypt_type: i32,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct SendImageItem {
+    pub media: SendCdnMedia,
+    pub mid_size: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct SendFileItem {
+    pub media: SendCdnMedia,
+    pub file_name: String,
+    pub len: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct SendMessageResponse {
+    #[serde(default)]
+    pub ret: Option<i32>,
+    #[serde(default)]
+    pub errcode: Option<i32>,
+    #[serde(default)]
+    pub errmsg: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Media upload URL (ilink/bot/getuploadurl)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub(crate) struct GetUploadUrlRequest {
+    pub filekey: String,
+    pub media_type: i32,
+    pub to_user_id: String,
+    pub rawsize: usize,
+    pub rawfilemd5: String,
+    pub filesize: usize,
+    pub no_need_thumb: bool,
+    pub aeskey: String,
+    pub base_info: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct GetUploadUrlResponse {
+    #[serde(default)]
+    pub ret: Option<i32>,
+    #[serde(default)]
+    pub errcode: Option<i32>,
+    #[serde(default)]
+    pub errmsg: Option<String>,
+    #[serde(default)]
+    pub upload_param: Option<String>,
+    #[serde(default)]
+    pub thumb_upload_param: Option<String>,
+    #[serde(default)]
+    pub upload_full_url: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Typing / Config (ilink/bot/getconfig, ilink/bot/sendtyping)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub(crate) struct GetConfigRequest {
+    pub ilink_user_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_token: Option<String>,
+    pub base_info: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct GetConfigResponse {
+    #[serde(default)]
+    pub ret: Option<i32>,
+    #[serde(default)]
+    pub errcode: Option<i32>,
+    #[serde(default)]
+    pub errmsg: Option<String>,
+    #[serde(default)]
+    pub typing_ticket: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct SendTypingRequest {
+    pub ilink_user_id: String,
+    pub typing_ticket: String,
+    pub status: i32,
+    pub base_info: serde_json::Value,
 }
 
 // ---------------------------------------------------------------------------
@@ -321,6 +455,7 @@ mod tests {
                 item_list: vec![SendMessageItem {
                     item_type: ITEM_TYPE_TEXT,
                     text_item: Some(SendTextItem { text: "Hello".into() }),
+                    ..Default::default()
                 }],
                 context_token: Some("ctx_abc".into()),
             },
@@ -348,6 +483,7 @@ mod tests {
                 item_list: vec![SendMessageItem {
                     item_type: ITEM_TYPE_TEXT,
                     text_item: Some(SendTextItem { text: "Hi".into() }),
+                    ..Default::default()
                 }],
                 context_token: None,
             },

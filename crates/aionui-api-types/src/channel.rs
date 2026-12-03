@@ -87,6 +87,34 @@ pub struct SyncChannelSettingsRequest {
     pub platform: String,
 }
 
+/// Request body for `POST /api/channel/send` and `POST /api/runtime/channel/send`.
+///
+/// Proactively sends a text message, image, or file to a channel user.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ChannelSendRequest {
+    pub platform: String,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub chat_id: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub image_path: Option<String>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+}
+
+/// Response body for `POST /api/channel/send`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChannelSendResponse {
+    pub success: bool,
+    pub platform: String,
+    pub chat_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+}
+
 /// Assistant binding request for a channel platform.
 ///
 /// New writes must use assistant identity only. Legacy backend / agent fields
@@ -855,5 +883,23 @@ mod tests {
         .unwrap_err();
 
         assert!(err.to_string().contains("unknown field `agent_type`"), "{err}");
+    }
+
+    #[test]
+    fn test_channel_send_request_to_optional() {
+        let without_to: ChannelSendRequest =
+            serde_json::from_value(json!({ "platform": "weixin", "text": "hello" })).unwrap();
+        assert_eq!(without_to.platform, "weixin");
+        assert!(without_to.to.is_none());
+        assert_eq!(without_to.text.as_deref(), Some("hello"));
+
+        let with_to: ChannelSendRequest = serde_json::from_value(json!({
+            "platform": "weixin",
+            "to": "bob",
+            "image_path": "/tmp/img.png"
+        }))
+        .unwrap();
+        assert_eq!(with_to.to.as_deref(), Some("bob"));
+        assert_eq!(with_to.image_path.as_deref(), Some("/tmp/img.png"));
     }
 }

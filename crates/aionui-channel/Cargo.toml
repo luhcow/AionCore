@@ -8,7 +8,17 @@ default = []
 telegram = ["dep:reqwest"]
 lark = ["dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util", "dep:prost", "dep:rustls", "dep:rustls-native-certs"]
 dingtalk = ["dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util", "dep:rustls", "dep:rustls-native-certs"]
-weixin = ["dep:reqwest", "dep:futures-util", "dep:base64", "dep:uuid"]
+weixin = [
+    "dep:reqwest",
+    "dep:futures-util",
+    "dep:base64",
+    "dep:uuid",
+    "dep:aes",
+    "dep:cipher",
+    "dep:md-5",
+    "dep:hex",
+    "dep:mime_guess",
+]
 slack = ["dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util", "dep:rustls", "dep:rustls-native-certs"]
 discord = ["dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util", "dep:rustls", "dep:rustls-native-certs"]
 
@@ -39,6 +49,15 @@ rustls = { workspace = true, optional = true }
 rustls-native-certs = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
+aes = { workspace = true, optional = true }
+cipher = { workspace = true, optional = true }
+md-5 = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+mime_guess = { workspace = true, optional = true }
 
 [dev-dependencies]
 aionui-ai-agent = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+wiremock.workspace = true
+tower = { workspace = true, features = ["util"] }
+http-body-util.workspace = true

@@ -8,11 +8,16 @@ use super::*;
 // because it hands the ranker the whole population by construction.
 
 use aionui_db::models::ConversationRow;
-use aionui_db::{IConversationRepository, SqliteConversationRepository, SqliteProjectStore, init_database_memory};
+use aionui_db::{
+    IConversationRepository, SqliteConversationRepository, SqliteProjectStore, SqliteUserRepository,
+    init_database_memory,
+};
 
 struct TargetsCtx {
     targets: MentionableTargets,
     repo: Arc<SqliteConversationRepository>,
+    user_repo: Arc<SqliteUserRepository>,
+    project_service: Arc<ProjectService>,
 }
 
 async fn setup_targets_ctx() -> TargetsCtx {
@@ -29,6 +34,7 @@ async fn setup_targets_ctx() -> TargetsCtx {
         .unwrap();
     }
     let repo = Arc::new(SqliteConversationRepository::new(db.pool().clone()));
+    let user_repo = Arc::new(SqliteUserRepository::new(db.pool().clone()));
     let store: Arc<dyn aionui_db::IProjectStore> = Arc::new(SqliteProjectStore::new(db.pool().clone()));
     // Leaked so the shared in-memory pool outlives the test, as in the team
     // integration tests.
@@ -38,8 +44,12 @@ async fn setup_targets_ctx() -> TargetsCtx {
         std::env::temp_dir().join("aionui-session-message-targets-test"),
     ));
     TargetsCtx {
-        targets: MentionableTargets::new(repo.clone(), project_service),
+        targets: MentionableTargets::new(repo.clone(), project_service.clone())
+            .with_user_repo(user_repo.clone())
+            .with_high_trust_collab(false),
         repo,
+        user_repo,
+        project_service,
     }
 }
 
@@ -848,4 +858,255 @@ fn an_unparsable_cursor_restarts_rather_than_failing_the_picker() {
     // Notably what a cursor minted by the previous build looks like: it handed
     // back conversation ids, not offsets.
     assert_eq!(parse_cursor(Some("conv_019fd1e1")), 0);
+}
+
+// ── High-trust cross-user collaboration ─────────────────────────────
+
+#[tokio::test]
+async fn high_trust_disabled_keeps_other_users_conversations_hidden() {
+    let ctx = setup_targets_ctx().await;
+    ctx.insert_plain("c_mine", "mine").await;
+    ctx.insert(NewConversation {
+        user_id: "user_2",
+        id: "c_theirs",
+        name: "theirs",
+        updated_at: 100,
+        ..Default::default()
+    })
+    .await;
+
+    let ids = ctx.list("c_current", SessionMentionableQuery::default()).await;
+    assert_eq!(ids, vec!["c_mine"]);
+}
+
+#[tokio::test]
+async fn high_trust_enabled_lists_active_other_users_with_username_annotation() {
+    let mut ctx = setup_targets_ctx().await;
+    let alice = ctx.user_repo.create_user("alice", "hash").await.unwrap();
+    let bob_disabled = ctx.user_repo.create_user("bob", "hash").await.unwrap();
+    ctx.user_repo
+        .set_status(&bob_disabled.id, UserStatus::Disabled)
+        .await
+        .unwrap();
+
+    ctx.targets = MentionableTargets::new(ctx.repo.clone(), ctx.project_service.clone())
+        .with_user_repo(ctx.user_repo.clone())
+        .with_high_trust_collab(true);
+
+    ctx.insert(NewConversation {
+        user_id: "user_1",
+        id: "c_current",
+        name: "current",
+        updated_at: 10,
+        ..Default::default()
+    })
+    .await;
+    ctx.insert(NewConversation {
+        user_id: "user_1",
+        id: "c_mine",
+        name: "my-chat",
+        updated_at: 20,
+        ..Default::default()
+    })
+    .await;
+    ctx.insert(NewConversation {
+        user_id: "user_2",
+        id: "c_u2",
+        name: "user2-chat",
+        updated_at: 30,
+        ..Default::default()
+    })
+    .await;
+    ctx.repo
+        .create(&ConversationRow {
+            id: "c_alice".to_owned(),
+            user_id: alice.id.clone(),
+            name: "auth-review".to_owned(),
+            r#type: "acp".to_owned(),
+            extra: "{}".to_owned(),
+            model: None,
+            status: Some("finished".to_owned()),
+            source: Some("aionui".to_owned()),
+            channel_chat_id: None,
+            pinned: false,
+            pinned_at: None,
+            created_at: 1,
+            updated_at: 40,
+            project_id: None,
+            folder_id: None,
+            name_source: None,
+        })
+        .await
+        .unwrap();
+    ctx.repo
+        .create(&ConversationRow {
+            id: "c_alice_team".to_owned(),
+            user_id: alice.id.clone(),
+            name: "alice-team".to_owned(),
+            r#type: "acp".to_owned(),
+            extra: r#"{"teamId":"team_1"}"#.to_owned(),
+            model: None,
+            status: Some("finished".to_owned()),
+            source: Some("aionui".to_owned()),
+            channel_chat_id: None,
+            pinned: false,
+            pinned_at: None,
+            created_at: 1,
+            updated_at: 50,
+            project_id: None,
+            folder_id: None,
+            name_source: None,
+        })
+        .await
+        .unwrap();
+    ctx.repo
+        .create(&ConversationRow {
+            id: "c_bob_disabled".to_owned(),
+            user_id: bob_disabled.id.clone(),
+            name: "disabled-chat".to_owned(),
+            r#type: "acp".to_owned(),
+            extra: "{}".to_owned(),
+            model: None,
+            status: Some("finished".to_owned()),
+            source: Some("aionui".to_owned()),
+            channel_chat_id: None,
+            pinned: false,
+            pinned_at: None,
+            created_at: 1,
+            updated_at: 60,
+            project_id: None,
+            folder_id: None,
+            name_source: None,
+        })
+        .await
+        .unwrap();
+
+    let page = ctx
+        .targets
+        .list("user_1", "c_current", &SessionMentionableQuery::default())
+        .await
+        .unwrap();
+
+    let summary: Vec<(&str, &str)> = page
+        .items
+        .iter()
+        .map(|item| (item.id.as_str(), item.name.as_str()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("c_alice", "[alice] auth-review"),
+            ("c_u2", "[user_2] user2-chat"),
+            ("c_mine", "my-chat"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn high_trust_enabled_supports_search_id_lookup_and_pagination_across_users() {
+    let mut ctx = setup_targets_ctx().await;
+    let alice = ctx.user_repo.create_user("alice", "hash").await.unwrap();
+    ctx.targets = MentionableTargets::new(ctx.repo.clone(), ctx.project_service.clone())
+        .with_user_repo(ctx.user_repo.clone())
+        .with_high_trust_collab(true);
+
+    ctx.insert(NewConversation {
+        user_id: "user_1",
+        id: "c_mine_1",
+        name: "auth-local",
+        updated_at: 10,
+        ..Default::default()
+    })
+    .await;
+    ctx.insert(NewConversation {
+        user_id: "user_1",
+        id: "c_mine_2",
+        name: "notes",
+        updated_at: 20,
+        ..Default::default()
+    })
+    .await;
+    ctx.repo
+        .create(&ConversationRow {
+            id: "c_alice_1".to_owned(),
+            user_id: alice.id.clone(),
+            name: "auth-backend".to_owned(),
+            r#type: "acp".to_owned(),
+            extra: "{}".to_owned(),
+            model: None,
+            status: Some("finished".to_owned()),
+            source: Some("aionui".to_owned()),
+            channel_chat_id: None,
+            pinned: false,
+            pinned_at: None,
+            created_at: 1,
+            updated_at: 30,
+            project_id: None,
+            folder_id: None,
+            name_source: None,
+        })
+        .await
+        .unwrap();
+
+    // Search query matches across users without matching the `[alice]` prefix.
+    let searched = ctx
+        .targets
+        .list("user_1", "c_current", &with_query("auth"))
+        .await
+        .unwrap();
+    assert_eq!(
+        searched
+            .items
+            .iter()
+            .map(|i| (i.id.as_str(), i.name.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("c_alice_1", "[alice] auth-backend"), ("c_mine_1", "auth-local")]
+    );
+
+    // ID lookup works across users too.
+    let by_id = ctx
+        .targets
+        .list("user_1", "c_current", &with_id("c_alice_1"))
+        .await
+        .unwrap();
+    assert_eq!(by_id.items.len(), 1);
+    assert_eq!(by_id.items[0].name, "[alice] auth-backend");
+
+    // Cursor walks across combined pages cleanly.
+    let page1 = ctx
+        .targets
+        .list(
+            "user_1",
+            "c_current",
+            &SessionMentionableQuery {
+                limit: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        page1.items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+        vec!["c_alice_1", "c_mine_2"]
+    );
+    assert_eq!(page1.next_cursor.as_deref(), Some("2"));
+
+    let page2 = ctx
+        .targets
+        .list(
+            "user_1",
+            "c_current",
+            &SessionMentionableQuery {
+                limit: Some(2),
+                cursor: page1.next_cursor,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        page2.items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+        vec!["c_mine_1"]
+    );
+    assert!(page2.next_cursor.is_none());
 }

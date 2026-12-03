@@ -59,11 +59,31 @@ pub struct AcpConnection {
     /// bridge binary). Connection-static; per-session `cwd`/`extra_args` come
     /// from `SessionConfig` at `open_session`.
     command: aionui_common::CommandSpec,
+    /// Explicit mid-turn `session/prompt` steer support (e.g. `agy acp`),
+    /// complementing `initialize` discovery (`agentInfo.name == "Antigravity ACP Server"`).
+    supports_prompt_steer: bool,
 }
 
 impl AcpConnection {
     pub fn new(spawner: Arc<dyn Spawner>, command: aionui_common::CommandSpec) -> Self {
-        Self { spawner, command }
+        Self {
+            spawner,
+            command,
+            supports_prompt_steer: false,
+        }
+    }
+
+    pub fn with_supports_prompt_steer(mut self, supports_prompt_steer: bool) -> Self {
+        self.supports_prompt_steer = supports_prompt_steer;
+        self
+    }
+}
+
+fn merge_spawn_env(cmd: &mut aionui_common::CommandSpec, spawn_env: &[aionui_common::EnvVar]) {
+    for entry in spawn_env {
+        if !cmd.env.iter().any(|existing| existing.name == entry.name) {
+            cmd.env.push(entry.clone());
+        }
     }
 }
 
@@ -93,6 +113,7 @@ impl BackendConnection for AcpConnection {
         // Spawner/ManagedProcess rather than the legacy CliAgentProcess path).
         let mut cmd = self.command.clone();
         cmd.args.extend(config.extra_args.iter().cloned());
+        merge_spawn_env(&mut cmd, &config.spawn_env);
         if let Some(cwd) = &config.cwd {
             cmd.cwd = Some(cwd.clone());
         }
@@ -111,6 +132,14 @@ impl BackendConnection for AcpConnection {
             config: config.clone(),
         };
         let mut backend = AcpSessionBackend::spawn_with_wake(logical_id, io, wake, config.idle_ttl_ms).await;
+
+        let supports_prompt_steer = self.supports_prompt_steer || config.supports_prompt_steer;
+        backend.supports_prompt_steer = supports_prompt_steer;
+        if supports_prompt_steer {
+            backend.capabilities.supported_commands.steer = true;
+            backend.capabilities.accepts_proactive_input = true;
+            backend.capabilities.supports_midturn_delivery = true;
+        }
 
         // Seed the immutable capability snapshot's current model/mode from config
         // (parity with codex/claude). SetModel/SetMode updates flow via
@@ -305,6 +334,9 @@ pub struct AcpSessionBackend {
     /// backend is Arc'd, parity with codex/claude). Immutable after open; the
     /// reader-discovered available models/modes are merged in `capabilities()`.
     capabilities: Capabilities,
+    /// Open-time override indicating the ACP server accepts mid-turn `session/prompt`
+    /// steering (`agy acp`), merged with `Discovered.supports_prompt_steer`.
+    supports_prompt_steer: bool,
     /// Reader-filled available models/modes (from the `session/new`|`load`
     /// response). Behind a sync Mutex so the sync `capabilities()` merges them
     /// without awaiting (the static base cannot carry per-session discovery).
@@ -394,6 +426,10 @@ type PendingPermOptions = Arc<Mutex<HashMap<String, Vec<(String, String)>>>>;
 struct PendingPrompt {
     /// The turn epoch this prompt opened (stamped on the synthesized TurnResult).
     turn_gen: u64,
+    /// Marked `true` once a newer `Command::Steer` prompt has taken over this
+    /// turn: its early `end_turn` response only completes handover and must NOT
+    /// emit `SessionEvent::TurnResult` or clear `turn_in_flight`.
+    superseded: bool,
 }
 
 /// Reader-discovered models/modes (from the `session/new`|`load` response).
@@ -421,6 +457,9 @@ struct Discovered {
     /// (values/labels) surfaces to the UI via the existing modes/models path; this
     /// is purely the dispatch allowlist.
     config_options: Vec<String>,
+    /// Set when `initialize` identifies `"Antigravity ACP Server"` (or
+    /// `agentCapabilities.supportsPromptSteer`), enabling mid-turn `Command::Steer`.
+    supports_prompt_steer: bool,
 }
 
 impl AcpSessionBackend {
@@ -505,6 +544,19 @@ impl AcpSessionBackend {
     #[cfg(any(test, feature = "test-support"))]
     pub async fn set_pending_preamble_for_test(&self, preamble: impl Into<String>) {
         *self.pending_preamble.lock().await = Some(preamble.into());
+    }
+
+    /// Test-support seam: build an `AcpSessionBackend` with prompt steering
+    /// pre-enabled (simulating `agy acp` / `"Antigravity ACP Server"` without
+    /// waiting on a live `initialize` round-trip).
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn build_with_io_steer(session_id: impl Into<String>, io: Box<dyn AgentIo>) -> Self {
+        let mut backend = Self::spawn(session_id.into(), io).await;
+        backend.supports_prompt_steer = true;
+        backend.capabilities.supported_commands.steer = true;
+        backend.capabilities.accepts_proactive_input = true;
+        backend.capabilities.supports_midturn_delivery = true;
+        backend
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -635,6 +687,7 @@ impl AcpSessionBackend {
         Self {
             session_id,
             capabilities: acp_capabilities(),
+            supports_prompt_steer: false,
             discovered,
             rpc_id: AtomicU64::new(0),
             turn_gen,
@@ -829,6 +882,7 @@ impl AcpSessionBackend {
         };
         let mut cmd = command.clone();
         cmd.args.extend(self.wake.config.extra_args.iter().cloned());
+        merge_spawn_env(&mut cmd, &self.wake.config.spawn_env);
         if let Some(cwd) = &self.wake.config.cwd {
             cmd.cwd = Some(cwd.clone());
         }
@@ -1223,31 +1277,63 @@ async fn reader_task(ctx: ReaderCtx) {
                         }
 
                         // session/prompt response → THE ACP TERMINAL. Synthesize
-                        // TurnResult from stopReason (success/error/cancelled).
-                        let pending = pending_prompts.lock().await.remove(&rid);
+                        // TurnResult from stopReason (success/error/cancelled), or
+                        // complete superseded handover when a Steer prompt has
+                        // taken over this turn.
+                        let (pending, remaining_empty) = {
+                            let mut guard = pending_prompts.lock().await;
+                            let entry = guard.remove(&rid);
+                            (entry, guard.is_empty())
+                        };
                         if let Some(pending) = pending {
-                            // F-4: the prompt-response terminal ends the turn → clear
-                            // the turn-active flag so the idle timer may suspend.
-                            turn_in_flight.store(false, Ordering::SeqCst);
-                            // G1-B: only peek stderr for an ERROR terminal (the cause
-                            // of a generic JSON-RPC error lives there); a success
-                            // response never needs it — avoids a peek every turn.
-                            let stderr_tail = if frame.get("error").is_some() {
-                                Some(io.peek_stderr(crate::adapter::STDERR_PEEK_LINES).await)
+                            let has_error = frame.get("error").is_some();
+                            if pending.superseded && !has_error {
+                                // Handover from superseded prompt to the active Steer
+                                // prompt: accumulate any reported usage from the first
+                                // segment, keep `turn_in_flight` true, and suppress
+                                // `TurnResult` so the reducer stays `Running`.
+                                if let Some(usage_ev) = parse_acp_result_usage(&frame) {
+                                    emit(&event_tx, &session_id, pending.turn_gen, usage_ev);
+                                }
+                                tracing::debug!(
+                                    conversation_id = %session_id,
+                                    rpc_id = rid,
+                                    turn_gen = pending.turn_gen,
+                                    "acp: superseded prompt completed handover (TurnResult suppressed)"
+                                );
+                            } else if pending.superseded && has_error && !remaining_empty {
+                                tracing::debug!(
+                                    conversation_id = %session_id,
+                                    rpc_id = rid,
+                                    turn_gen = pending.turn_gen,
+                                    "acp: superseded prompt errored while successor still pending"
+                                );
                             } else {
-                                None
-                            };
-                            // Terminal usage: the session/prompt RESPONSE carries
-                            // result.usage{inputTokens,outputTokens,totalTokens, cost?}
-                            // on bridges that report it (claude-agent-acp, hermes). It
-                            // was previously DROPPED (only the streaming usage_update,
-                            // which lacks the per-direction split, was read). Emit a
-                            // UsageDelta BEFORE the terminal (mirrors claude C-2).
-                            if let Some(usage_ev) = parse_acp_result_usage(&frame) {
-                                emit(&event_tx, &session_id, pending.turn_gen, usage_ev);
+                                // F-4: the prompt-response terminal ends the turn → clear
+                                // the turn-active flag so the idle timer may suspend.
+                                if remaining_empty {
+                                    turn_in_flight.store(false, Ordering::SeqCst);
+                                }
+                                // G1-B: only peek stderr for an ERROR terminal (the cause
+                                // of a generic JSON-RPC error lives there); a success
+                                // response never needs it — avoids a peek every turn.
+                                let stderr_tail = if has_error {
+                                    Some(io.peek_stderr(crate::adapter::STDERR_PEEK_LINES).await)
+                                } else {
+                                    None
+                                };
+                                // Terminal usage: the session/prompt RESPONSE carries
+                                // result.usage{inputTokens,outputTokens,totalTokens, cost?}
+                                // on bridges that report it (claude-agent-acp, hermes). It
+                                // was previously DROPPED (only the streaming usage_update,
+                                // which lacks the per-direction split, was read). Emit a
+                                // UsageDelta BEFORE the terminal (mirrors claude C-2).
+                                if let Some(usage_ev) = parse_acp_result_usage(&frame) {
+                                    emit(&event_tx, &session_id, pending.turn_gen, usage_ev);
+                                }
+                                let ev = synth_turn_result(&frame, pending.turn_gen, stderr_tail.as_deref());
+                                emit(&event_tx, &session_id, pending.turn_gen, ev);
                             }
-                            let ev = synth_turn_result(&frame, pending.turn_gen, stderr_tail.as_deref());
-                            emit(&event_tx, &session_id, pending.turn_gen, ev);
                         }
                     }
                 }
@@ -1258,7 +1344,9 @@ async fn reader_task(ctx: ReaderCtx) {
     }
 
     // F-4: the reader loop ended (process exited / stdout EOF) → any in-flight turn
-    // is terminal. Clear the turn-active flag so the idle timer is unblocked.
+    // is terminal. Clear pending prompts and the turn-active flag so the idle timer
+    // is unblocked and no stale pending prompts survive.
+    pending_prompts.lock().await.clear();
     turn_in_flight.store(false, Ordering::SeqCst);
 
     // Backend session gone (process exited / stdout EOF): signal the live binding
@@ -1334,9 +1422,27 @@ fn handle_initialize_response(result: &Value, discovered: &Arc<std::sync::Mutex<
                 .collect()
         })
         .unwrap_or_default();
-    if !methods.is_empty() {
+    let is_antigravity_server = result
+        .get("agentInfo")
+        .and_then(|info| info.get("name"))
+        .and_then(Value::as_str)
+        == Some("Antigravity ACP Server");
+    let advertised_steer = result
+        .get("agentCapabilities")
+        .and_then(|caps| {
+            caps.get("supportsPromptSteer")
+                .or_else(|| caps.get("supports_prompt_steer"))
+        })
+        .and_then(Value::as_bool)
+        == Some(true);
+    if !methods.is_empty() || is_antigravity_server || advertised_steer {
         let mut disc = discovered.lock().unwrap_or_else(|e| e.into_inner());
-        disc.auth_methods = methods;
+        if !methods.is_empty() {
+            disc.auth_methods = methods;
+        }
+        if is_antigravity_server || advertised_steer {
+            disc.supports_prompt_steer = true;
+        }
     }
 }
 
@@ -2267,10 +2373,13 @@ impl SessionBackend for AcpSessionBackend {
                 let id = self.next_rpc_id();
                 // Record the pending prompt so the reader synthesizes the terminal
                 // from its response's stopReason (the ACP terminal path).
-                self.pending_prompts
-                    .lock()
-                    .await
-                    .insert(id, PendingPrompt { turn_gen: cur_gen });
+                self.pending_prompts.lock().await.insert(
+                    id,
+                    PendingPrompt {
+                        turn_gen: cur_gen,
+                        superseded: false,
+                    },
+                );
                 // Wave 0c-F: on the FIRST send, prepend the preset `[Assistant Rules]`
                 // block as a leading text block (ACP has no system-prompt field).
                 // Drained once via take() so later turns are unaffected.
@@ -2445,8 +2554,77 @@ impl SessionBackend for AcpSessionBackend {
                     turn_gen: self.turn_gen.load(Ordering::SeqCst),
                 })
             }
-            // ACP base wire has no equivalent → reject (cap advertises false).
-            Command::Steer { .. } => Err(BackendError::CommandNotSupported { command: "steer" }),
+            // Mid-turn steer via `session/prompt` (supported by `agy acp` /
+            // `"Antigravity ACP Server"`): keeps the active `turn_gen`, marks
+            // prior active pending prompts as `superseded = true`, and rolls
+            // back cleanly if `write_frame` fails.
+            Command::Steer { content, client_msg_id } => {
+                let caps = self.capabilities();
+                if !caps.supported_commands.steer {
+                    return Err(BackendError::CommandNotSupported { command: "steer" });
+                }
+                let blocks = caps.prompt_blocks;
+                if let Some(bad) = content.iter().find(|b| !blocks.allows(b)) {
+                    return Err(BackendError::CommandNotSupported {
+                        command: crate::capability::block_kind_name(bad),
+                    });
+                }
+                self.suspend
+                    .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
+                    .await?;
+                let sid = self.bound_session().await?;
+                let cur_gen = self.turn_gen.load(Ordering::SeqCst);
+                let new_id = self.next_rpc_id();
+                let prior_active_ids: Vec<u64> = {
+                    let mut pending = self.pending_prompts.lock().await;
+                    let mut flipped = Vec::new();
+                    for (&rpc_id, entry) in pending.iter_mut() {
+                        if !entry.superseded {
+                            entry.superseded = true;
+                            flipped.push(rpc_id);
+                        }
+                    }
+                    pending.insert(
+                        new_id,
+                        PendingPrompt {
+                            turn_gen: cur_gen,
+                            superseded: false,
+                        },
+                    );
+                    flipped
+                };
+                let prompt = build_prompt_blocks(&content);
+                let frame = json!({
+                    "jsonrpc": "2.0", "id": new_id, "method": "session/prompt",
+                    "params": { "sessionId": sid, "prompt": prompt }
+                });
+                if let Err(err) = self.write_frame(frame).await {
+                    let mut pending = self.pending_prompts.lock().await;
+                    pending.remove(&new_id);
+                    for rpc_id in prior_active_ids {
+                        if let Some(entry) = pending.get_mut(&rpc_id) {
+                            entry.superseded = false;
+                        }
+                    }
+                    return Err(match err {
+                        BackendError::Transport(_) => err,
+                        other => BackendError::Transport(other.to_string()),
+                    });
+                }
+                if let Some(cmid) = client_msg_id {
+                    emit(
+                        &self.event_tx,
+                        &self.session_id,
+                        cur_gen,
+                        SessionEvent::PromptAccepted { client_msg_id: cmid },
+                    );
+                }
+                Ok(CommandReceipt {
+                    accepted: true,
+                    admission: Admission::NoTurn,
+                    turn_gen: cur_gen,
+                })
+            }
             // G4: ACP exposes generic config options (e.g. claude-acp `effort`,
             // category `thought_level`) via `session/set_config_option {sessionId,
             // optionId, value}` (the SDK method, written as raw JSON-RPC). mode/model
@@ -2575,6 +2753,11 @@ impl SessionBackend for AcpSessionBackend {
         // #101: merge the discovered slash commands (available_commands_update).
         if !disc.slash_commands.is_empty() {
             caps.slash_commands = disc.slash_commands.clone();
+        }
+        if self.supports_prompt_steer || disc.supports_prompt_steer {
+            caps.supported_commands.steer = true;
+            caps.accepts_proactive_input = true;
+            caps.supports_midturn_delivery = true;
         }
         caps
     }
@@ -4097,5 +4280,385 @@ mod tests {
             "replayed available_commands_update must still fill discovered.slash_commands \
              (suppression is UI-only), got {cmds:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn initialize_antigravity_acp_server_enables_midturn_steer_while_generic_stays_conservative() {
+        let agy_init =
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"Antigravity ACP Server\",\"version\":\"1.5.21\"}}}\n"
+                .to_vec();
+        let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_tail(agy_init);
+        let release = fake.stdout_releaser();
+        let backend = AcpSessionBackend::build_with_io("sess-agy-init", Box::new(fake)).await;
+        backend.set_pending_init_for_test(1).await;
+        assert!(!backend.capabilities().supports_midturn_delivery);
+        assert!(!backend.capabilities().supported_commands.steer);
+        assert!(!backend.capabilities().accepts_proactive_input);
+
+        release();
+        for _ in 0..40 {
+            if backend.capabilities().supports_midturn_delivery {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let caps = backend.capabilities();
+        assert!(caps.supports_midturn_delivery);
+        assert!(caps.supported_commands.steer);
+        assert!(caps.accepts_proactive_input);
+        assert!(caps.prompt_blocks.image);
+
+        // Generic ACP server must stay conservative (false) and reject Steer.
+        let generic_init =
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"opencode\",\"version\":\"1.16.2\"}}}\n"
+                .to_vec();
+        let fake_generic = FakeAgentIo::never_exits(Vec::new()).with_gated_tail(generic_init);
+        let release_generic = fake_generic.stdout_releaser();
+        let generic_backend = AcpSessionBackend::build_with_io("sess-generic-init", Box::new(fake_generic)).await;
+        generic_backend.set_pending_init_for_test(1).await;
+        release_generic();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let generic_caps = generic_backend.capabilities();
+        assert!(!generic_caps.supports_midturn_delivery);
+        assert!(!generic_caps.supported_commands.steer);
+        assert!(!generic_caps.accepts_proactive_input);
+
+        let err = generic_backend
+            .dispatch(Command::Steer {
+                content: vec![ContentBlock::Text("interrupt".into())],
+                client_msg_id: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BackendError::CommandNotSupported { command: "steer" }));
+    }
+
+    #[tokio::test]
+    async fn steer_handover_suppresses_old_turn_result_accumulates_usage_and_completes_on_new_id() {
+        use super::super::Orchestrator;
+        use crate::state::SessionState;
+        use futures_util::StreamExt as _;
+
+        // Segment 1: old prompt id 1 finishes early with end_turn + usage (handover).
+        // Segment 2: new steer prompt id 2 streams fused text and finishes turn.
+        let seg1 = format!(
+            "{}\n{}\n",
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"part1 "}}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn","usage":{"inputTokens":12,"outputTokens":8,"totalTokens":20}}}"#,
+        )
+        .into_bytes();
+        let seg2 = format!(
+            "{}\n{}\n",
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"part2"}}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":10,"totalTokens":15}}}"#,
+        )
+        .into_bytes();
+
+        let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_segments(vec![seg1, seg2]);
+        let captured = fake.captured_stdin();
+        let release_next = fake.segment_releaser();
+        let backend = Arc::new(AcpSessionBackend::build_with_io_steer("sess-steer", Box::new(fake)).await);
+        backend.bind_for_test("acp-sid").await;
+
+        let orch = std::sync::Arc::new(Orchestrator::new(256));
+        let mut states = orch.subscribe_state("sess-steer");
+        let mut events = backend.events();
+
+        let send_receipt = orch
+            .send(
+                backend.as_ref(),
+                "sess-steer",
+                vec![ContentBlock::Text("run 5s task".into())],
+                super::super::types::CommandMeta::default(),
+            )
+            .await
+            .expect("send accepted");
+        assert_eq!(send_receipt.admission, Admission::Started);
+        assert_eq!(send_receipt.turn_gen, 1);
+
+        let run = {
+            let orch = orch.clone();
+            let backend = Arc::clone(&backend);
+            tokio::spawn(async move { orch.run(backend.as_ref()).await })
+        };
+        tokio::task::yield_now().await;
+
+        // Steer mid-turn with text + image: must NOT increment turn_gen, must return NoTurn.
+        let steer_receipt = backend
+            .dispatch(Command::Steer {
+                content: vec![
+                    ContentBlock::Text("PINEAPPLE".into()),
+                    ContentBlock::Image {
+                        data: vec![0x89, 0x50, 0x4E, 0x47],
+                        media_type: "image/png".into(),
+                    },
+                ],
+                client_msg_id: Some("steer-msg-1".into()),
+            })
+            .await
+            .expect("steer accepted");
+        assert!(steer_receipt.accepted);
+        assert_eq!(steer_receipt.admission, Admission::NoTurn);
+        assert_eq!(steer_receipt.turn_gen, 1);
+
+        // Verify PromptAccepted was emitted for the steer message and image block reached wire.
+        let mut saw_prompt_accepted = false;
+        for _ in 0..10 {
+            if let Ok(Some(env)) = tokio::time::timeout(std::time::Duration::from_millis(50), events.next()).await
+                && matches!(
+                    &env.event,
+                    SessionEvent::PromptAccepted { client_msg_id } if client_msg_id == "steer-msg-1"
+                )
+            {
+                saw_prompt_accepted = true;
+                break;
+            }
+        }
+        assert!(saw_prompt_accepted, "steer must emit PromptAccepted");
+
+        let mut steer_frame = None;
+        for _ in 0..50 {
+            let raw_stdin = String::from_utf8(captured.lock().await.clone()).unwrap();
+            if let Some(found) = raw_stdin
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .find(|f| f["id"] == 2)
+            {
+                steer_frame = Some(found);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let steer_frame = steer_frame.expect("steer session/prompt id 2 written");
+        assert_eq!(steer_frame["method"], "session/prompt");
+        assert_eq!(steer_frame["params"]["prompt"][1]["type"], "image");
+
+        // Release Segment 1: old id 1 finishes with end_turn + usage.
+        // TurnResult MUST be suppressed, usage MUST be emitted, turn_in_flight MUST stay true.
+        release_next();
+        let mut saw_seg1_usage = false;
+        let mut saw_premature_result = false;
+        for _ in 0..10 {
+            match tokio::time::timeout(std::time::Duration::from_millis(80), events.next()).await {
+                Ok(Some(env)) => match env.event {
+                    SessionEvent::UsageDelta { total_tokens, .. } if total_tokens == 20 => {
+                        saw_seg1_usage = true;
+                        break;
+                    }
+                    SessionEvent::TurnResult { .. } => {
+                        saw_premature_result = true;
+                        break;
+                    }
+                    _ => {}
+                },
+                _ => break,
+            }
+        }
+        assert!(saw_seg1_usage, "usage from superseded prompt must be preserved");
+        assert!(!saw_premature_result, "superseded end_turn must NOT emit TurnResult");
+        assert!(
+            backend.turn_in_flight.load(Ordering::SeqCst),
+            "turn_in_flight must remain true while successor prompt is active"
+        );
+
+        // Release Segment 2: new id 2 completes the turn -> TurnResult + Idle.
+        release_next();
+        let unlocked = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut saw_running = false;
+            while let Some(snap) = states.next().await {
+                if snap.session_id != "sess-steer" {
+                    continue;
+                }
+                if matches!(snap.state, SessionState::Running { .. }) {
+                    saw_running = true;
+                }
+                if matches!(snap.state, SessionState::Idle) && snap.can_send && saw_running {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("must not hang");
+        assert!(unlocked, "new steer prompt terminal must unlock orchestrator to Idle");
+        assert!(!backend.turn_in_flight.load(Ordering::SeqCst));
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), run).await;
+    }
+
+    #[tokio::test]
+    async fn steer_write_failure_rolls_back_superseded_flag_and_new_pending_prompt() {
+        use futures_util::StreamExt as _;
+
+        let tail = format!(
+            "{}\n{}\n",
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}"#,
+        )
+        .into_bytes();
+        let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_tail(tail);
+        let release = fake.stdout_releaser();
+        let backend = AcpSessionBackend::build_with_io_steer("sess-rollback", Box::new(fake)).await;
+        backend.bind_for_test("acp-sid").await;
+
+        backend
+            .dispatch(Command::Send {
+                content: vec![ContentBlock::Text("first".into())],
+                metadata: super::super::types::CommandMeta::default(),
+            })
+            .await
+            .expect("send accepted");
+
+        // Break stdin so the steer write fails.
+        *backend.stdin.lock().await = None;
+        let err = backend
+            .dispatch(Command::Steer {
+                content: vec![ContentBlock::Text("fail steer".into())],
+                client_msg_id: Some("steer-fail".into()),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BackendError::Transport(_)));
+
+        // Rollback invariant: id 2 removed, id 1 restored to superseded=false.
+        {
+            let pending = backend.pending_prompts.lock().await;
+            assert_eq!(pending.len(), 1);
+            let orig = pending.get(&1).expect("original prompt id 1 still pending");
+            assert!(!orig.superseded, "superseded flag must roll back to false");
+        }
+
+        // Now original id 1 completes normally and emits TurnResult.
+        let mut events = backend.events();
+        release();
+        let got_result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(env) = events.next().await {
+                if let SessionEvent::TurnResult { is_error, .. } = env.event {
+                    return Some(is_error);
+                }
+            }
+            None
+        })
+        .await
+        .expect("must not hang")
+        .expect("original prompt emits TurnResult after rollback");
+        assert!(!got_result);
+        assert!(!backend.turn_in_flight.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn superseded_error_with_no_successor_emits_error_turn_result_fallback() {
+        use futures_util::StreamExt as _;
+
+        let tail =
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"upstream failure\"}}\n".to_vec();
+        let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_tail(tail);
+        let release = fake.stdout_releaser();
+        let backend = AcpSessionBackend::build_with_io_steer("sess-sup-err", Box::new(fake)).await;
+
+        backend.turn_in_flight.store(true, Ordering::SeqCst);
+        backend.pending_prompts.lock().await.insert(
+            1,
+            PendingPrompt {
+                turn_gen: 1,
+                superseded: true,
+            },
+        );
+
+        let mut events = backend.events();
+        release();
+
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(env) = events.next().await {
+                if let SessionEvent::TurnResult { is_error, .. } = env.event {
+                    return Some(is_error);
+                }
+            }
+            None
+        })
+        .await
+        .expect("must not hang")
+        .expect("superseded error with empty remaining pending_prompts emits fallback TurnResult");
+        assert!(ev, "fallback TurnResult must have is_error = true");
+        assert!(!backend.turn_in_flight.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn process_crash_clears_pending_prompts_and_settles_running_turn() {
+        use super::super::Orchestrator;
+        use crate::state::{ErrorReason, SessionState};
+        use futures_util::StreamExt as _;
+
+        let fake = FakeAgentIo::new(
+            Vec::new(),
+            Some(crate::event::ExitStatusLite {
+                code: Some(1),
+                signal: None,
+            }),
+        )
+        .with_gated_tail(Vec::new());
+        let release_stdout = fake.stdout_releaser();
+        let release_exit = {
+            let gate = fake.stdout_releaser();
+            drop(gate);
+            // FakeAgentIo::new has exit_ready=false; release_exit unlocks wait_for_exit.
+            fake.release_exit();
+        };
+        let _ = release_exit;
+        let backend = Arc::new(AcpSessionBackend::build_with_io_steer("sess-crash", Box::new(fake)).await);
+        backend.bind_for_test("acp-sid").await;
+
+        let orch = std::sync::Arc::new(Orchestrator::new(256));
+        let mut states = orch.subscribe_state("sess-crash");
+
+        orch.send(
+            backend.as_ref(),
+            "sess-crash",
+            vec![ContentBlock::Text("start".into())],
+            super::super::types::CommandMeta::default(),
+        )
+        .await
+        .expect("send accepted");
+        backend
+            .dispatch(Command::Steer {
+                content: vec![ContentBlock::Text("steer".into())],
+                client_msg_id: None,
+            })
+            .await
+            .expect("steer accepted");
+        assert_eq!(backend.pending_prompts.lock().await.len(), 2);
+
+        let run = {
+            let orch = orch.clone();
+            let backend = Arc::clone(&backend);
+            tokio::spawn(async move { orch.run(backend.as_ref()).await })
+        };
+        tokio::task::yield_now().await;
+        // Release gated empty tail → stdout hits EOF → reader cleans up and emits Detached.
+        release_stdout();
+
+        let crashed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(snap) = states.next().await {
+                if snap.session_id == "sess-crash"
+                    && matches!(
+                        snap.state,
+                        SessionState::Error {
+                            reason: ErrorReason::Crashed
+                        }
+                    )
+                {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("must not hang");
+        assert!(crashed, "process crash must settle Running turn to Error::Crashed");
+        assert!(
+            backend.pending_prompts.lock().await.is_empty(),
+            "EOF cleanup must clear all remaining pending_prompts"
+        );
+        assert!(!backend.turn_in_flight.load(Ordering::SeqCst));
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), run).await;
     }
 }

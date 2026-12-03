@@ -11,8 +11,10 @@ use crate::constants::{WEIXIN_API_TIMEOUT, WEIXIN_POLL_TIMEOUT};
 use crate::error::ChannelError;
 
 use super::types::{
-    GetUpdatesRequest, GetUpdatesResponse, ILinkResponse, ITEM_TYPE_TEXT, QrCodeData, QrCodeStatusData,
-    SendMessageItem, SendMessageMsg, SendMessageRequest, SendTextItem,
+    GetConfigRequest, GetConfigResponse, GetUpdatesRequest, GetUpdatesResponse, GetUploadUrlRequest,
+    GetUploadUrlResponse, ILinkResponse, ITEM_TYPE_FILE, ITEM_TYPE_IMAGE, ITEM_TYPE_TEXT, QrCodeData, QrCodeStatusData,
+    SendCdnMedia, SendFileItem, SendImageItem, SendMessageItem, SendMessageMsg, SendMessageRequest,
+    SendMessageResponse, SendTextItem, SendTypingRequest,
 };
 
 /// HTTP client for the WeChat iLink Bot API.
@@ -177,6 +179,58 @@ impl WeixinApi {
     // Send message
     // -----------------------------------------------------------------------
 
+    /// Send a list of message items via `POST /ilink/bot/sendmessage`.
+    pub async fn send_items(
+        &self,
+        to_user_id: &str,
+        item_list: Vec<SendMessageItem>,
+        context_token: Option<&str>,
+    ) -> Result<(), ChannelError> {
+        let context_token = context_token.map(str::trim).filter(|t| !t.is_empty()).ok_or_else(|| {
+            ChannelError::MessageSendFailed(format!(
+                "WEIXIN_CONTEXT_TOKEN_EXPIRED: missing context_token for user '{to_user_id}'"
+            ))
+        })?;
+
+        debug!(to_user_id, items = item_list.len(), "Sending WeChat message");
+
+        let body = SendMessageRequest {
+            msg: SendMessageMsg {
+                to_user_id: to_user_id.to_string(),
+                client_id: Uuid::new_v4().to_string(),
+                message_type: 2,
+                message_state: 2,
+                item_list,
+                context_token: Some(context_token.to_owned()),
+            },
+            base_info: serde_json::json!({}),
+        };
+
+        let resp: SendMessageResponse = self
+            .authenticated_post("ilink/bot/sendmessage", &body, WEIXIN_API_TIMEOUT)
+            .await
+            .map_err(|e| {
+                warn!(to_user_id, error = %e, "sendmessage failed");
+                ChannelError::MessageSendFailed(format!("sendmessage failed: {e}"))
+            })?;
+
+        let ret = resp.ret.unwrap_or(0);
+        let errcode = resp.errcode.unwrap_or(0);
+        if ret != 0 || errcode != 0 {
+            let errmsg = resp.errmsg.unwrap_or_default();
+            if ret == -2 || errcode == -2 {
+                return Err(ChannelError::MessageSendFailed(format!(
+                    "WEIXIN_CONTEXT_TOKEN_EXPIRED: sendmessage API error ret={ret} errcode={errcode}: {errmsg}"
+                )));
+            }
+            return Err(ChannelError::MessageSendFailed(format!(
+                "sendmessage API error ret={ret} errcode={errcode}: {errmsg}"
+            )));
+        }
+
+        Ok(())
+    }
+
     /// Send a text message.
     ///
     /// `POST /ilink/bot/sendmessage`
@@ -186,30 +240,122 @@ impl WeixinApi {
         text: &str,
         context_token: Option<&str>,
     ) -> Result<(), ChannelError> {
-        debug!(to_user_id, "Sending WeChat message");
+        let item = SendMessageItem {
+            item_type: ITEM_TYPE_TEXT,
+            text_item: Some(SendTextItem { text: text.to_string() }),
+            ..Default::default()
+        };
+        self.send_items(to_user_id, vec![item], context_token).await
+    }
 
-        let body = SendMessageRequest {
-            msg: SendMessageMsg {
-                to_user_id: to_user_id.to_string(),
-                client_id: Uuid::new_v4().to_string(),
-                message_type: 2,
-                message_state: 2,
-                item_list: vec![SendMessageItem {
-                    item_type: ITEM_TYPE_TEXT,
-                    text_item: Some(SendTextItem { text: text.to_string() }),
-                }],
-                context_token: context_token.map(String::from),
-            },
+    /// Request a CDN upload URL / parameter via `POST /ilink/bot/getuploadurl`.
+    pub async fn get_upload_url(&self, req: &GetUploadUrlRequest) -> Result<GetUploadUrlResponse, ChannelError> {
+        let resp: GetUploadUrlResponse = self
+            .authenticated_post("ilink/bot/getuploadurl", req, WEIXIN_API_TIMEOUT)
+            .await?;
+
+        let ret = resp.ret.unwrap_or(0);
+        let errcode = resp.errcode.unwrap_or(0);
+        if ret != 0 || errcode != 0 {
+            let errmsg = resp.errmsg.unwrap_or_default();
+            return Err(ChannelError::PlatformApi(format!(
+                "getuploadurl API error ret={ret} errcode={errcode}: {errmsg}"
+            )));
+        }
+
+        Ok(resp)
+    }
+
+    /// Send an encrypted CDN image item via `POST /ilink/bot/sendmessage`.
+    pub async fn send_image_message(
+        &self,
+        to_user_id: &str,
+        media: SendCdnMedia,
+        mid_size: usize,
+        context_token: Option<&str>,
+    ) -> Result<(), ChannelError> {
+        let item = SendMessageItem {
+            item_type: ITEM_TYPE_IMAGE,
+            image_item: Some(SendImageItem { media, mid_size }),
+            ..Default::default()
+        };
+        self.send_items(to_user_id, vec![item], context_token).await
+    }
+
+    /// Send an encrypted CDN file item via `POST /ilink/bot/sendmessage`.
+    pub async fn send_file_message(
+        &self,
+        to_user_id: &str,
+        media: SendCdnMedia,
+        file_name: String,
+        raw_size: usize,
+        context_token: Option<&str>,
+    ) -> Result<(), ChannelError> {
+        let item = SendMessageItem {
+            item_type: ITEM_TYPE_FILE,
+            file_item: Some(SendFileItem {
+                media,
+                file_name,
+                len: raw_size.to_string(),
+            }),
+            ..Default::default()
+        };
+        self.send_items(to_user_id, vec![item], context_token).await
+    }
+
+    // -----------------------------------------------------------------------
+    // Typing indicator
+    // -----------------------------------------------------------------------
+
+    /// Fetch bot configuration (including `typing_ticket`) via `POST /ilink/bot/getconfig`.
+    pub async fn get_config(
+        &self,
+        ilink_user_id: &str,
+        context_token: Option<&str>,
+    ) -> Result<GetConfigResponse, ChannelError> {
+        let body = GetConfigRequest {
+            ilink_user_id: ilink_user_id.to_string(),
+            context_token: context_token.map(String::from),
             base_info: serde_json::json!({}),
         };
 
-        let _resp: serde_json::Value = self
-            .authenticated_post("ilink/bot/sendmessage", &body, WEIXIN_API_TIMEOUT)
-            .await
-            .map_err(|e| {
-                warn!(to_user_id, error = %e, "sendmessage failed");
-                ChannelError::MessageSendFailed(format!("sendmessage failed: {e}"))
-            })?;
+        let resp: GetConfigResponse = self
+            .authenticated_post("ilink/bot/getconfig", &body, WEIXIN_API_TIMEOUT)
+            .await?;
+
+        let ret = resp.ret.unwrap_or(0);
+        let errcode = resp.errcode.unwrap_or(0);
+        if ret != 0 || errcode != 0 {
+            let errmsg = resp.errmsg.unwrap_or_default();
+            return Err(ChannelError::PlatformApi(format!(
+                "getconfig API error ret={ret} errcode={errcode}: {errmsg}"
+            )));
+        }
+
+        Ok(resp)
+    }
+
+    /// Send typing status (`status = 1` start, `status = 2` stop) via `POST /ilink/bot/sendtyping`.
+    pub async fn send_typing(&self, ilink_user_id: &str, typing_ticket: &str, status: i32) -> Result<(), ChannelError> {
+        let body = SendTypingRequest {
+            ilink_user_id: ilink_user_id.to_string(),
+            typing_ticket: typing_ticket.to_string(),
+            status,
+            base_info: serde_json::json!({}),
+        };
+
+        let resp: SendMessageResponse = self
+            .authenticated_post("ilink/bot/sendtyping", &body, WEIXIN_API_TIMEOUT)
+            .await?;
+
+        let ret = resp.ret.unwrap_or(0);
+        let errcode = resp.errcode.unwrap_or(0);
+        if ret != 0 || errcode != 0 {
+            let errmsg = resp.errmsg.unwrap_or_default();
+            return Err(ChannelError::PlatformApi(format!(
+                "sendtyping API error ret={ret} errcode={errcode}: {errmsg}"
+            )));
+        }
 
         Ok(())
     }
@@ -254,5 +400,38 @@ mod tests {
         let api2 = WeixinApi::new(client2, "https://example.com", "tok");
         // Extremely unlikely to collide (2^32 space)
         assert_ne!(api1.wechat_uin(), api2.wechat_uin());
+    }
+
+    #[tokio::test]
+    async fn send_message_rejects_missing_context_token() {
+        let api = WeixinApi::new(Client::new(), "https://example.com", "tok");
+        let err = api.send_message("peer@im.wechat", "hi", None).await.unwrap_err();
+        assert!(
+            matches!(err, ChannelError::MessageSendFailed(ref m) if m.starts_with("WEIXIN_CONTEXT_TOKEN_EXPIRED:")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_message_maps_ret_minus_two_to_context_token_expired() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/ilink/bot/sendmessage"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ret": -2,
+                "errmsg": "expired"
+            })))
+            .mount(&server)
+            .await;
+
+        let api = WeixinApi::new(Client::new(), &server.uri(), "tok");
+        let err = api
+            .send_message("peer@im.wechat", "hi", Some("ctx_old"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ChannelError::MessageSendFailed(ref m) if m.starts_with("WEIXIN_CONTEXT_TOKEN_EXPIRED:")),
+            "unexpected error: {err:?}"
+        );
     }
 }

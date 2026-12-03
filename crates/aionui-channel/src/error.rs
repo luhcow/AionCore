@@ -46,6 +46,12 @@ pub enum ChannelError {
     #[error("Message send failed: {0}")]
     MessageSendFailed(String),
 
+    #[error("Agent busy: {0}")]
+    AgentBusy(String),
+
+    #[error("Rate limited: {0}")]
+    RateLimited(String),
+
     #[error("{0}")]
     Database(#[from] aionui_db::DbError),
 

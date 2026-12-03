@@ -24,7 +24,8 @@ use aionui_conversation::skill_resolver::{ResolvedAgentSkill, SkillResolver};
 use aionui_db::models::ConversationRow;
 use aionui_db::{
     IConversationRepository, ISettingsRepository, SqliteAcpSessionRepository, SqliteAgentMetadataRepository,
-    SqliteConversationRepository, SqliteProjectStore, SqliteSettingsRepository, init_database_memory,
+    SqliteConversationRepository, SqliteProjectStore, SqliteSettingsRepository, SqliteUserRepository,
+    init_database_memory,
 };
 use aionui_project::ProjectService;
 use aionui_realtime::EventBroadcaster;
@@ -239,6 +240,7 @@ pub struct Ctx {
     pub conversation_service: ConversationService,
     pub conversation_repo: Arc<SqliteConversationRepository>,
     pub settings_repo: Arc<SqliteSettingsRepository>,
+    pub user_repo: Arc<SqliteUserRepository>,
     pub task_manager: Arc<dyn IWorkerTaskManager>,
     pub stub_task_manager: Arc<StubTaskManager>,
     pub broadcaster: Arc<RecordingBroadcaster>,
@@ -275,6 +277,7 @@ pub async fn setup_with_clock(clock: Arc<TestClock>) -> Ctx {
 
     let conversation_repo = Arc::new(SqliteConversationRepository::new(pool.clone()));
     let settings_repo = Arc::new(SqliteSettingsRepository::new(pool.clone()));
+    let user_repo = Arc::new(SqliteUserRepository::new(pool.clone()));
     let broadcaster = Arc::new(RecordingBroadcaster::default());
     let stub_task_manager = Arc::new(StubTaskManager::default());
     let task_manager: Arc<dyn IWorkerTaskManager> = stub_task_manager.clone();
@@ -302,6 +305,8 @@ pub async fn setup_with_clock(clock: Arc<TestClock>) -> Ctx {
         rate_limiter: rate_limiter.clone(),
         notify: notify.clone(),
     }));
+    service.with_user_repo(user_repo.clone());
+    service.with_high_trust_collab(false);
 
     let project_service = Arc::new(ProjectService::new(
         Arc::new(SqliteProjectStore::new(pool.clone())),
@@ -310,10 +315,15 @@ pub async fn setup_with_clock(clock: Arc<TestClock>) -> Ctx {
 
     Ctx {
         service,
-        targets: Arc::new(MentionableTargets::new(conversation_repo.clone(), project_service)),
+        targets: Arc::new(
+            MentionableTargets::new(conversation_repo.clone(), project_service)
+                .with_user_repo(user_repo.clone())
+                .with_high_trust_collab(false),
+        ),
         conversation_service,
         conversation_repo,
         settings_repo,
+        user_repo,
         task_manager,
         stub_task_manager,
         broadcaster,
@@ -359,6 +369,11 @@ impl Ctx {
 
     pub async fn create_team_conversation(&self, id: &str, team_id: &str) -> ConversationRow {
         self.insert_row(USER, id, "team chat", serde_json::json!({ "teamId": team_id }))
+            .await
+    }
+
+    pub async fn create_team_conversation_for(&self, user_id: &str, id: &str, team_id: &str) -> ConversationRow {
+        self.insert_row(user_id, id, "team chat", serde_json::json!({ "teamId": team_id }))
             .await
     }
 
@@ -460,10 +475,14 @@ impl Ctx {
     /// The last user message's text for `id`, read back out of the JSON
     /// envelope the message row stores.
     pub async fn last_user_message_content(&self, id: &str) -> String {
+        self.last_user_message_content_for(USER, id).await
+    }
+
+    pub async fn last_user_message_content_for(&self, user_id: &str, id: &str) -> String {
         let page = self
             .conversation_repo
             .list_messages_page(
-                USER,
+                user_id,
                 id,
                 &aionui_db::MessagePageParams {
                     limit: 50,

@@ -32,23 +32,38 @@ use crate::runtime_status::conversation_runtime_reporter;
 pub(crate) enum BackendRoute {
     /// claude/codex — direct-CLI via `build_session_instance`.
     DirectCli,
-    /// agy — direct-CLI via its own factory (does NOT speak ACP).
+    /// agy — legacy direct-CLI (`agy -p`) via its own factory when
+    /// `AIONUI_ANTIGRAVITY_LEGACY_CLI=1|true`.
     Antigravity,
-    /// A real ACP vendor: the `AcpAgentManager` handshake path.
+    /// ACP runtime path (`AcpAgentManager` for generic ACP vendors; `agy acp`
+    /// via `AcpConnection` for antigravity by default).
     AcpManager,
 }
 
-const CONFIGURED_NON_ACP_ROUTES: &[(&str, BackendRoute)] = &[
-    ("antigravity", BackendRoute::Antigravity),
-    ("claude", BackendRoute::DirectCli),
-    ("codex", BackendRoute::DirectCli),
-];
+pub(crate) const ANTIGRAVITY_LEGACY_CLI_ENV: &str = "AIONUI_ANTIGRAVITY_LEGACY_CLI";
+
+pub(crate) fn is_antigravity_legacy_cli() -> bool {
+    std::env::var(ANTIGRAVITY_LEGACY_CLI_ENV).ok().is_some_and(|value| {
+        let trimmed = value.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    })
+}
+
+const CONFIGURED_NON_ACP_ROUTES: &[(&str, BackendRoute)] =
+    &[("claude", BackendRoute::DirectCli), ("codex", BackendRoute::DirectCli)];
 
 fn configured_non_acp_routes() -> &'static [(&'static str, BackendRoute)] {
     CONFIGURED_NON_ACP_ROUTES
 }
 
-pub(crate) fn route_for_backend(backend: Option<&str>) -> BackendRoute {
+fn route_for_backend_with_legacy(backend: Option<&str>, legacy_antigravity: bool) -> BackendRoute {
+    if backend == Some("antigravity") {
+        return if legacy_antigravity {
+            BackendRoute::Antigravity
+        } else {
+            BackendRoute::AcpManager
+        };
+    }
     backend
         .and_then(|backend| {
             configured_non_acp_routes()
@@ -57,6 +72,10 @@ pub(crate) fn route_for_backend(backend: Option<&str>) -> BackendRoute {
                 .map(|(_, route)| *route)
         })
         .unwrap_or(BackendRoute::AcpManager)
+}
+
+pub(crate) fn route_for_backend(backend: Option<&str>) -> BackendRoute {
+    route_for_backend_with_legacy(backend, is_antigravity_legacy_cli())
 }
 
 pub(super) async fn build(
@@ -89,7 +108,7 @@ pub(super) async fn build(
                 "antigravity conversations cannot be forked".into(),
             ));
         }
-        return super::antigravity::build(
+        return super::antigravity::build_legacy(
             deps,
             crate::session_context::AntigravitySessionBuildContext {
                 config,
@@ -195,7 +214,7 @@ pub(super) async fn build(
     // Appended AFTER the launch policy so a vendor's own configured args keep
     // their position; the CLI we spawn here is the vendor binary itself, so its
     // argv is exactly `agent_metadata.args` plus these.
-    let acp_delivery = crate::factory::resolve_skill_delivery(
+    let mut acp_delivery = crate::factory::resolve_skill_delivery(
         deps.as_ref(),
         &ctx.user_id,
         &ctx.conversation_id,
@@ -204,6 +223,49 @@ pub(super) async fn build(
     )
     .await;
     command_spec.args.extend(acp_delivery.plan.extra_args.iter().cloned());
+
+    if config.backend.as_deref() == Some("antigravity") {
+        if config.fork.is_some() {
+            return Err(AgentError::Conflict(
+                "antigravity conversations cannot be forked".into(),
+            ));
+        }
+        acp_delivery.injected_prefix = crate::factory::compose_injected_prefix_for(
+            deps.as_ref(),
+            &ctx.user_id,
+            config.preset_context.as_deref(),
+            &config.skills,
+            &acp_delivery.plan.mode,
+        )
+        .await;
+        let instance = crate::session_agent::build_antigravity_acp_instance(
+            crate::session_agent::SessionBuildInputs {
+                conversation_id: ctx.conversation_id.clone(),
+                user_id: ctx.user_id.clone(),
+                workspace: ctx.workspace.clone(),
+                config: &config,
+                metadata: &meta,
+                skill_delivery: acp_delivery,
+                session_snapshot: build_context.session_snapshot.as_ref(),
+                backend_session_id: build_context.session_id.clone(),
+                mcp_server_repo: deps.mcp_server_repo.as_ref(),
+                runtime_env: &ctx.runtime_env,
+                broadcaster: deps.broadcaster.clone(),
+                catalog_writeback: Some((meta.id.clone(), deps.agent_registry.catalog_sender())),
+                acp_session_repo: Some(deps.acp_agent_service.repo()),
+                prompt_dump_dir: None,
+                permission_hook_body: None,
+            },
+            command_spec,
+            deps.session_spawner.clone(),
+        )
+        .await?;
+        tracing::info!(
+            conversation_id = %ctx.conversation_id,
+            "antigravity: routing conversation through `agy acp` (AcpConnection / SessionAgentTask)"
+        );
+        return Ok(instance);
+    }
 
     let session_snapshot = build_context.session_snapshot;
 
@@ -360,6 +422,7 @@ async fn resolve_agent_command_spec(
         .command
         .as_deref()
         .filter(|value| !value.is_empty())
+        .or_else(|| (meta.backend.as_deref() == Some("antigravity")).then_some("agy"))
         .ok_or_else(|| AgentError::bad_request(format!("Agent '{}' has no spawn command configured", meta.name)))?;
     let reporter = conversation_runtime_reporter(broadcaster, user_id.to_owned(), conversation_id.to_owned());
     let resolved = ensure_runtime_command_with_reporter(command, Some(reporter.as_ref()))
@@ -1278,14 +1341,61 @@ mod tests {
         assert!(servers.is_empty());
     }
 
-    /// Antigravity arrives on the ACP factory because the renderer puts every
-    /// non-aionrs agent on the ACP chat surface — but agy does not speak ACP.
-    /// Routing it to the manager makes the initialize handshake time out and the
-    /// user sees "The selected Agent failed to start", with a fully working agy
-    /// installed. Verified end-to-end from the AionUi UI.
+    struct AntigravityLegacyEnvGuard;
+    impl AntigravityLegacyEnvGuard {
+        fn set(val: Option<&str>) -> Self {
+            match val {
+                Some(v) => unsafe { std::env::set_var(ANTIGRAVITY_LEGACY_CLI_ENV, v) },
+                None => unsafe { std::env::remove_var(ANTIGRAVITY_LEGACY_CLI_ENV) },
+            }
+            Self
+        }
+    }
+    impl Drop for AntigravityLegacyEnvGuard {
+        fn drop(&mut self) {
+            unsafe { std::env::remove_var(ANTIGRAVITY_LEGACY_CLI_ENV) };
+        }
+    }
+
+    fn antigravity_env_lock() -> &'static std::sync::Mutex<()> {
+        static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
+    /// Antigravity now defaults to `agy acp` (`BackendRoute::AcpManager`), with
+    /// `AIONUI_ANTIGRAVITY_LEGACY_CLI=1|true` preserving the legacy `agy -p` route.
     #[test]
-    fn antigravity_never_routes_to_the_acp_manager() {
-        assert_eq!(route_for_backend(Some("antigravity")), BackendRoute::Antigravity);
+    fn antigravity_routes_to_acp_manager_by_default_and_supports_legacy_toggle() {
+        assert_eq!(
+            route_for_backend_with_legacy(Some("antigravity"), false),
+            BackendRoute::AcpManager
+        );
+        assert_eq!(
+            route_for_backend_with_legacy(Some("antigravity"), true),
+            BackendRoute::Antigravity
+        );
+
+        let _lock = antigravity_env_lock().lock().unwrap();
+        {
+            let _g = AntigravityLegacyEnvGuard::set(None);
+            assert!(!is_antigravity_legacy_cli());
+            assert_eq!(route_for_backend(Some("antigravity")), BackendRoute::AcpManager);
+        }
+        {
+            let _g = AntigravityLegacyEnvGuard::set(Some("0"));
+            assert!(!is_antigravity_legacy_cli());
+            assert_eq!(route_for_backend(Some("antigravity")), BackendRoute::AcpManager);
+        }
+        {
+            let _g = AntigravityLegacyEnvGuard::set(Some("1"));
+            assert!(is_antigravity_legacy_cli());
+            assert_eq!(route_for_backend(Some("antigravity")), BackendRoute::Antigravity);
+        }
+        {
+            let _g = AntigravityLegacyEnvGuard::set(Some("true"));
+            assert!(is_antigravity_legacy_cli());
+            assert_eq!(route_for_backend(Some("antigravity")), BackendRoute::Antigravity);
+        }
     }
 
     #[test]
@@ -1300,6 +1410,19 @@ mod tests {
             .iter()
             .filter(|descriptor| descriptor.origin == aionui_common::CapabilityOrigin::DirectDescriptor)
         {
+            if descriptor.backend_id == "antigravity" {
+                assert_eq!(
+                    route_for_backend_with_legacy(Some("antigravity"), false),
+                    BackendRoute::AcpManager,
+                    "antigravity defaults to ACP (`agy acp`)"
+                );
+                assert_eq!(
+                    route_for_backend_with_legacy(Some("antigravity"), true),
+                    BackendRoute::Antigravity,
+                    "antigravity legacy toggle preserves BackendRoute::Antigravity"
+                );
+                continue;
+            }
             assert_ne!(
                 route_for_backend(Some(descriptor.backend_id)),
                 BackendRoute::AcpManager,
@@ -1331,5 +1454,85 @@ mod tests {
         assert_eq!(route_for_backend(Some("gemini")), BackendRoute::AcpManager);
         assert_eq!(route_for_backend(Some("opencode")), BackendRoute::AcpManager);
         assert_eq!(route_for_backend(None), BackendRoute::AcpManager);
+    }
+
+    #[test]
+    fn antigravity_acp_launch_policy_uses_acp_and_yolo_skip_permissions() {
+        let meta = aionui_api_types::AgentMetadata {
+            id: "a9f3c21e".into(),
+            icon: None,
+            name: "Antigravity".into(),
+            name_i18n: None,
+            description: None,
+            description_i18n: None,
+            backend: Some("antigravity".into()),
+            agent_type: aionui_common::AgentType::Antigravity,
+            agent_source: aionui_api_types::AgentSource::Builtin,
+            agent_source_info: aionui_api_types::AgentSourceInfo::default(),
+            enabled: true,
+            available: true,
+            command: Some("agy".into()),
+            resolved_command: None,
+            args: vec![],
+            env: vec![],
+            native_skills_dirs: None,
+            skill_delivery: None,
+            behavior_policy: aionui_api_types::BehaviorPolicy::default(),
+            yolo_id: Some("yolo".into()),
+            sort_order: 0,
+            team_capable: true,
+            last_check_status: None,
+            last_check_kind: None,
+            last_check_error_code: None,
+            last_check_error_message: None,
+            last_check_error_details: None,
+            last_check_guidance: None,
+            last_check_latency_ms: None,
+            last_check_at: None,
+            last_success_at: None,
+            last_failure_at: None,
+            handshake: aionui_api_types::AgentHandshake::default(),
+            has_command_override: false,
+            env_override_key_count: 0,
+        };
+
+        let mut default_spec = CommandSpec {
+            command: "agy".into(),
+            args: vec![],
+            env: vec![],
+            cwd: Some("/tmp/ws".into()),
+        };
+        apply_acp_launch_policy(
+            &mut default_spec,
+            AcpLaunchPolicyInput {
+                metadata: &meta,
+                config: &AcpBuildExtra::default(),
+                session_snapshot: None,
+                runtime_env: &[],
+            },
+        );
+        assert_eq!(default_spec.command.as_os_str(), "agy");
+        assert_eq!(default_spec.args, vec!["acp"]);
+
+        let mut yolo_spec = CommandSpec {
+            command: "agy".into(),
+            args: vec![],
+            env: vec![],
+            cwd: Some("/tmp/ws".into()),
+        };
+        apply_acp_launch_policy(
+            &mut yolo_spec,
+            AcpLaunchPolicyInput {
+                metadata: &meta,
+                config: &AcpBuildExtra {
+                    session_mode: Some("yolo".into()),
+                    ..Default::default()
+                },
+                session_snapshot: None,
+                runtime_env: &[],
+            },
+        );
+        assert_eq!(yolo_spec.command.as_os_str(), "agy");
+        assert_eq!(yolo_spec.args, vec!["acp", "--dangerously-skip-permissions"]);
     }
 }

@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use aionui_api_types::{PluginStatusChangedPayload, PluginStatusResponse, WebSocketMessage};
 use aionui_common::{decrypt_string, encrypt_string, now_ms};
@@ -11,7 +14,63 @@ use tracing::{debug, error, info, warn};
 
 use crate::error::ChannelError;
 use crate::plugin::{ChannelPlugin, PluginCallbacks};
-use crate::types::{PluginConfig, PluginStatus, PluginType, UnifiedIncomingMessage};
+use crate::types::{PluginConfig, PluginConfigOptions, PluginStatus, PluginType, UnifiedIncomingMessage};
+
+const CONFIG_EXTRA_DATA_DIR: &str = "_aion_data_dir";
+const CONFIG_EXTRA_OWNER_USER_ID: &str = "_aion_owner_user_id";
+const PUSH_RATE_LIMIT_CAPACITY: f64 = 10.0;
+const PUSH_RATE_LIMIT_WINDOW_SECS: f64 = 60.0;
+
+#[derive(Debug, Clone)]
+struct TokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+/// Per-`(user_id, platform)` token-bucket rate limiter for proactive channel pushes.
+#[derive(Debug)]
+pub struct PushRateLimiter {
+    capacity: f64,
+    refill_per_sec: f64,
+    buckets: StdMutex<HashMap<(String, String), TokenBucket>>,
+}
+
+impl PushRateLimiter {
+    pub fn new(capacity: f64, window: Duration) -> Self {
+        let secs = window.as_secs_f64().max(1.0);
+        Self {
+            capacity: capacity.max(1.0),
+            refill_per_sec: capacity.max(1.0) / secs,
+            buckets: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn check(&self, user_id: &str, platform: &str) -> Result<(), ChannelError> {
+        self.check_at(user_id, platform, Instant::now())
+    }
+
+    pub(crate) fn check_at(&self, user_id: &str, platform: &str, now: Instant) -> Result<(), ChannelError> {
+        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (user_id.to_owned(), platform.to_owned());
+        let bucket = guard.entry(key).or_insert_with(|| TokenBucket {
+            tokens: self.capacity,
+            last_refill: now,
+        });
+
+        let elapsed = now.saturating_duration_since(bucket.last_refill).as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+        bucket.last_refill = now;
+
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            Ok(())
+        } else {
+            Err(ChannelError::RateLimited(format!(
+                "Proactive push rate limit exceeded for {platform}"
+            )))
+        }
+    }
+}
 
 /// Manages the lifecycle of channel plugins.
 ///
@@ -28,6 +87,8 @@ pub struct ChannelManager {
     repo: Arc<dyn IChannelRepository>,
     broadcaster: Arc<dyn EventBroadcaster>,
     encryption_key: [u8; 32],
+    data_dir: Option<PathBuf>,
+    push_rate_limiter: PushRateLimiter,
     /// Active plugin instances keyed by owner user ID + plugin ID.
     plugins: DashMap<ChannelRuntimeKey, Box<dyn ChannelPlugin>>,
     /// Sender for incoming messages from all plugins.
@@ -83,10 +144,26 @@ impl ChannelManager {
             repo,
             broadcaster,
             encryption_key,
+            data_dir: None,
+            push_rate_limiter: PushRateLimiter::new(
+                PUSH_RATE_LIMIT_CAPACITY,
+                Duration::from_secs_f64(PUSH_RATE_LIMIT_WINDOW_SECS),
+            ),
             plugins: DashMap::new(),
             message_tx,
             confirm_tx,
         }
+    }
+
+    /// Configures the base data directory for channel plugin state and media persistence.
+    pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.data_dir = Some(data_dir);
+        self
+    }
+
+    /// Enforces the per-`(owner_user_id, platform)` proactive push rate limit.
+    pub fn check_push_rate_limit(&self, owner_user_id: &str, platform: &str) -> Result<(), ChannelError> {
+        self.push_rate_limiter.check(owner_user_id, platform)
     }
 
     /// Returns the status of all registered plugins from the database.
@@ -165,8 +242,9 @@ impl ChannelManager {
             .ok_or_else(|| ChannelError::InvalidPluginType(format!("No implementation for {plugin_type}")))?;
 
         let callbacks = self.callbacks_for_owner(owner_user_id);
+        let runtime_config = self.with_runtime_context(owner_user_id, config);
 
-        if let Err(e) = plugin.initialize(config, callbacks).await {
+        if let Err(e) = plugin.initialize(runtime_config, callbacks).await {
             self.update_plugin_error(owner_user_id, plugin_id, &e.to_string()).await;
             self.broadcast_status_change(owner_user_id, plugin_id).await;
             return Err(e);
@@ -469,6 +547,27 @@ impl ChannelManager {
         ChannelRuntimeKey::new(owner_user_id, plugin_id)
     }
 
+    fn with_runtime_context(&self, owner_user_id: &str, mut config: PluginConfig) -> PluginConfig {
+        let opts = config.config.get_or_insert_with(|| PluginConfigOptions {
+            mode: None,
+            webhook_url: None,
+            rate_limit: None,
+            require_mention: None,
+            extra: HashMap::new(),
+        });
+        opts.extra.insert(
+            CONFIG_EXTRA_OWNER_USER_ID.to_owned(),
+            serde_json::Value::String(owner_user_id.to_owned()),
+        );
+        if let Some(ref data_dir) = self.data_dir {
+            opts.extra.insert(
+                CONFIG_EXTRA_DATA_DIR.to_owned(),
+                serde_json::Value::String(data_dir.to_string_lossy().into_owned()),
+            );
+        }
+        config
+    }
+
     fn callbacks_for_owner(&self, owner_user_id: &str) -> PluginCallbacks {
         let (plugin_msg_tx, mut plugin_msg_rx) = mpsc::channel::<UnifiedIncomingMessage>(64);
         let message_tx = self.message_tx.clone();
@@ -527,8 +626,9 @@ impl ChannelManager {
             .ok_or_else(|| ChannelError::InvalidPluginType(format!("No implementation for {plugin_type}")))?;
 
         let callbacks = self.callbacks_for_owner(owner_user_id);
+        let runtime_config = self.with_runtime_context(owner_user_id, config);
 
-        plugin.initialize(config, callbacks).await?;
+        plugin.initialize(runtime_config, callbacks).await?;
         plugin.start().await?;
 
         // Update DB with running status
@@ -661,6 +761,20 @@ impl crate::stream_relay::ChannelSender for ChannelManager {
     ) -> Result<(), crate::error::ChannelError> {
         self.edit_message(owner_user_id, plugin_id, chat_id, message_id, message)
             .await
+    }
+
+    async fn send_typing(
+        &self,
+        owner_user_id: &str,
+        plugin_id: &str,
+        chat_id: &str,
+        is_typing: bool,
+    ) -> Result<(), crate::error::ChannelError> {
+        if let Some(plugin) = self.plugins.get(&Self::runtime_key(owner_user_id, plugin_id)) {
+            plugin.send_typing(chat_id, is_typing).await
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -1608,5 +1722,31 @@ mod tests {
         assert_eq!(mgr.default_plugin_name(PluginType::Weixin), "WeChat Bot");
         assert_eq!(mgr.default_plugin_name(PluginType::Slack), "Slack Bot");
         assert_eq!(mgr.default_plugin_name(PluginType::Discord), "Discord Bot");
+    }
+
+    #[test]
+    fn push_rate_limiter_enforces_burst_refills_and_isolates_keys() {
+        let limiter = PushRateLimiter::new(3.0, Duration::from_secs(60));
+        let t0 = Instant::now();
+
+        assert!(limiter.check_at("u1", "weixin", t0).is_ok());
+        assert!(limiter.check_at("u1", "weixin", t0).is_ok());
+        assert!(limiter.check_at("u1", "weixin", t0).is_ok());
+        assert!(matches!(
+            limiter.check_at("u1", "weixin", t0),
+            Err(ChannelError::RateLimited(_))
+        ));
+
+        // Different user or platform has independent bucket
+        assert!(limiter.check_at("u2", "weixin", t0).is_ok());
+        assert!(limiter.check_at("u1", "telegram", t0).is_ok());
+
+        // Refill 1 token after 20s (3 tokens / 60s = 1 token / 20s)
+        let t1 = t0 + Duration::from_secs(20);
+        assert!(limiter.check_at("u1", "weixin", t1).is_ok());
+        assert!(matches!(
+            limiter.check_at("u1", "weixin", t1),
+            Err(ChannelError::RateLimited(_))
+        ));
     }
 }

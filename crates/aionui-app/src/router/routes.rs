@@ -23,9 +23,9 @@ use aionui_auth::{
     AuthIdentityMode, AuthRouterState, AuthState, IRuntimeTokenVerifier, RefreshCoalescer,
     SystemDefaultFilesystemAdopter, auth_middleware, auth_routes, csrf_middleware, security_headers_middleware,
 };
-use aionui_channel::channel_routes;
 #[cfg(feature = "weixin")]
 use aionui_channel::weixin_login_route;
+use aionui_channel::{channel_routes, channel_runtime_routes};
 use aionui_common::ApiErrorLogContext;
 use aionui_conversation::{
     ConversationRuntimeRouterState, conversation_ops_routes, conversation_routes, conversation_runtime_routes,
@@ -133,26 +133,28 @@ pub async fn create_router_with_runtime(services: &AppServices) -> Result<(Route
         "startup: channel orchestrator spawned"
     );
 
-    // Restore enabled channel plugins (starts receiving IM messages)
+    // Restore enabled channel plugins across all active users (starts receiving IM messages)
     let chan_mgr = channel_components.manager;
     let chan_factory = channel_components.plugin_factory;
-    let chan_owner_user_id = channel_components.owner_user_id;
+    let restore_owner_user_ids = channel_components.restore_owner_user_ids;
     tokio::spawn(async move {
-        if let Some(chan_owner_user_id) = chan_owner_user_id {
-            if let Err(e) = chan_mgr.restore_plugins(&chan_owner_user_id, &chan_factory).await {
-                tracing::warn!(
-                    code = "BOOTSTRAP_DEGRADED_CHANNEL_RESTORE",
-                    stage = "channel.restore",
-                    owner_user_id = %chan_owner_user_id,
-                    error = %e,
-                    "failed to restore channel plugins"
-                );
-            }
-        } else {
+        if restore_owner_user_ids.is_empty() {
             tracing::info!(
                 stage = "channel.restore",
                 "skipping channel plugin restore until an owner user is available"
             );
+            return;
+        }
+        for uid in restore_owner_user_ids {
+            if let Err(e) = chan_mgr.restore_plugins(&uid, &chan_factory).await {
+                tracing::warn!(
+                    code = "BOOTSTRAP_DEGRADED_CHANNEL_RESTORE",
+                    stage = "channel.restore",
+                    owner_user_id = %uid,
+                    error = %e,
+                    "failed to restore channel plugins"
+                );
+            }
         }
     });
     tracing::info!(
@@ -331,6 +333,10 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
     #[cfg(feature = "weixin")]
     let weixin_login_authenticated = weixin_login_route(states.channel.clone())
         .route_layer(from_fn_with_state(auth_mw_state.clone(), auth_middleware));
+    // Runtime channel routes authenticate on their own runtime token header —
+    // deliberately NOT behind auth_middleware, mounted alongside
+    // `session_message_runtime` and `conversation_runtime`.
+    let channel_runtime = channel_runtime_routes(states.channel.clone());
     let channel_authenticated =
         channel_routes(states.channel).route_layer(from_fn_with_state(auth_mw_state.clone(), auth_middleware));
 
@@ -437,6 +443,7 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
     .merge(runtime_team_tools)
     .merge(session_message_runtime)
     .merge(conversation_runtime)
+    .merge(channel_runtime)
     .merge(office_proxy)
     .merge(public_assets)
     .layer(middleware::from_fn(security_headers_middleware));

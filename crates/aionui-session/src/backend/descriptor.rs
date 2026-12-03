@@ -113,7 +113,10 @@ const BACKEND_CAPABILITY_DESCRIPTORS: &[BackendCapabilityDescriptor] = &[
         cli_fallback: true,
         verified_version: VERIFIED_AGY_VERSION,
         origin: CapabilityOrigin::DirectDescriptor,
-        prompt: None,
+        prompt: Some(PromptCapabilities {
+            image: true,
+            audio: false,
+        }),
         fork: None,
     },
     BackendCapabilityDescriptor {

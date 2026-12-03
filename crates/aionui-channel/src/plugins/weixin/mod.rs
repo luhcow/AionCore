@@ -1,4 +1,5 @@
 mod api;
+pub mod cdn;
 mod login;
 mod plugin;
 mod types;

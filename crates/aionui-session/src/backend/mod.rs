@@ -335,4 +335,9 @@ pub struct SessionConfig {
     /// SESSION-cumulative across process recycles and app restarts. `None`
     /// (default) = fresh conversation, base 0. Other backends ignore it.
     pub initial_cost_usd: Option<f64>,
+    /// ACP backends that support mid-turn `session/prompt` steering (such as
+    /// `agy acp` / `"Antigravity ACP Server"`). Default `false` so generic ACP
+    /// backends stay one-prompt-at-a-time unless explicitly enabled here or
+    /// discovered from `initialize.agentInfo`.
+    pub supports_prompt_steer: bool,
 }

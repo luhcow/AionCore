@@ -637,3 +637,119 @@ async fn a_restarting_target_keeps_its_queue_and_is_drained_once_the_restart_fin
     let content = ctx.last_user_message_content("conv_target").await;
     assert!(content.contains("survive the restart"), "{content}");
 }
+
+// ── High-trust cross-user collaboration ─────────────────────────────
+
+#[tokio::test]
+async fn high_trust_disabled_returns_target_not_found_for_other_user() {
+    let ctx = setup().await;
+    let from = ctx.create_conversation("conv_from", "A", "/w/a").await;
+    ctx.create_conversation_for(OTHER_USER, "conv_other", "B", "/w/b").await;
+
+    let error = ctx
+        .service
+        .send(USER, &from.id, &request("conv_other", "hi"))
+        .await
+        .expect_err("cross-user send must be rejected when high-trust is disabled");
+
+    assert_eq!(error.code(), SessionToolErrorCode::TargetNotFound, "{error}");
+}
+
+#[tokio::test]
+async fn high_trust_enabled_delivers_to_other_active_users_conversation() {
+    let ctx = setup().await;
+    ctx.service.with_high_trust_collab(true);
+
+    let from = ctx.create_conversation("conv_from", "SenderSession", "/w/a").await;
+    ctx.create_conversation_for(OTHER_USER, "conv_other", "PeerSession", "/w/b")
+        .await;
+
+    let response = ctx
+        .service
+        .send(USER, &from.id, &request("conv_other", "please review PR #42"))
+        .await
+        .expect("cross-user send should succeed when high-trust is enabled");
+
+    assert_eq!(response.status, SessionDeliveryStatus::Delivered);
+    assert_eq!(response.to, "conv_other");
+    assert_eq!(ctx.user_message_count_for(OTHER_USER, "conv_other").await, 1);
+
+    let content = ctx.last_user_message_content_for(OTHER_USER, "conv_other").await;
+    assert!(content.contains("[[AION_SESSION_MESSAGE]]"), "{content}");
+    assert!(content.contains("from: SenderSession\tconv_from"), "{content}");
+    assert!(content.contains("/w/a (differs from yours"), "{content}");
+    assert!(content.contains("reply_to: conv_from"), "{content}");
+    assert!(content.contains("please review PR #42"), "{content}");
+}
+
+#[tokio::test]
+async fn high_trust_enabled_queues_and_drains_for_busy_other_users_conversation() {
+    let ctx = setup().await;
+    ctx.service.with_high_trust_collab(true);
+
+    let from = ctx.create_conversation("conv_from", "SenderSession", "/w/a").await;
+    ctx.create_conversation_for(OTHER_USER, "conv_other", "PeerSession", "/w/a")
+        .await;
+
+    let (claim, _agent) = ctx.make_busy("conv_other", false);
+    let response = ctx
+        .service
+        .send(USER, &from.id, &request("conv_other", "queued cross-user"))
+        .await
+        .expect("busy target should queue");
+    assert_eq!(response.status, SessionDeliveryStatus::Queued);
+    assert_eq!(ctx.queue.len_for("conv_other"), 1);
+
+    drop(claim);
+    ctx.drainer().tick_once().await;
+
+    assert!(ctx.queue.is_empty());
+    assert_eq!(ctx.user_message_count_for(OTHER_USER, "conv_other").await, 1);
+    let content = ctx.last_user_message_content_for(OTHER_USER, "conv_other").await;
+    assert!(content.contains("workspace: same"), "{content}");
+    assert!(content.contains("queued cross-user"), "{content}");
+}
+
+#[tokio::test]
+async fn high_trust_enabled_rejects_team_owned_cross_user_target() {
+    let ctx = setup().await;
+    ctx.service.with_high_trust_collab(true);
+
+    let from = ctx.create_conversation("conv_from", "A", "/w/a").await;
+    ctx.create_team_conversation_for(OTHER_USER, "conv_other_team", "team_1")
+        .await;
+
+    let error = ctx
+        .service
+        .send(USER, &from.id, &request("conv_other_team", "hi"))
+        .await
+        .expect_err("team-owned cross-user target must be rejected");
+
+    assert_eq!(error.code(), SessionToolErrorCode::TargetIsTeam, "{error}");
+}
+
+#[tokio::test]
+async fn high_trust_enabled_rejects_disabled_user_target_as_not_found() {
+    use aionui_db::{IUserRepository, UserStatus};
+
+    let ctx = setup().await;
+    ctx.service.with_high_trust_collab(true);
+
+    let disabled_user = ctx.user_repo.create_user("disabled_peer", "hash").await.unwrap();
+    ctx.user_repo
+        .set_status(&disabled_user.id, UserStatus::Disabled)
+        .await
+        .unwrap();
+
+    let from = ctx.create_conversation("conv_from", "A", "/w/a").await;
+    ctx.create_conversation_for(&disabled_user.id, "conv_disabled_peer", "Peer", "/w/b")
+        .await;
+
+    let error = ctx
+        .service
+        .send(USER, &from.id, &request("conv_disabled_peer", "hi"))
+        .await
+        .expect_err("disabled user's conversation must not be reachable");
+
+    assert_eq!(error.code(), SessionToolErrorCode::TargetNotFound, "{error}");
+}

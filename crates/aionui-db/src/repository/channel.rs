@@ -33,6 +33,11 @@ pub trait IChannelRepository: Send + Sync {
     /// Deletes a plugin by id. Returns `DbError::NotFound` if absent.
     async fn delete_plugin(&self, owner_user_id: &str, id: &str) -> Result<(), DbError>;
 
+    /// Returns distinct `owner_user_id` values that have at least one enabled plugin.
+    async fn list_enabled_plugin_owners(&self) -> Result<Vec<String>, DbError> {
+        Ok(vec![])
+    }
+
     // ── User CRUD ────────────────────────────────────────────────────
 
     /// Returns all authorized users for an owner.

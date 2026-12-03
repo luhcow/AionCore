@@ -14,11 +14,9 @@ pub(super) struct AcpLaunchPolicyInput<'a> {
 }
 
 pub(super) fn apply_acp_launch_policy(command_spec: &mut CommandSpec, input: AcpLaunchPolicyInput<'_>) {
-    apply_codex_runtime_config_args(
-        command_spec,
-        input.metadata,
-        initial_mode_from_build_context(input.metadata, input.config, input.session_snapshot).as_deref(),
-    );
+    let initial_mode = initial_mode_from_build_context(input.metadata, input.config, input.session_snapshot);
+    apply_codex_runtime_config_args(command_spec, input.metadata, initial_mode.as_deref());
+    apply_antigravity_acp_args(command_spec, input.metadata, initial_mode.as_deref());
     append_runtime_env(command_spec, input.runtime_env);
     append_claude_provider_env(command_spec, input.metadata);
 }
@@ -98,6 +96,37 @@ fn codex_sandbox_mode_for_requested_mode(mode: Option<&str>) -> &'static str {
     match mode.map(str::trim) {
         Some("agent-full-access" | "full-access" | "yoloNoSandbox") => "danger-full-access",
         _ => "workspace-write",
+    }
+}
+
+fn apply_antigravity_acp_args(command_spec: &mut CommandSpec, metadata: &AgentMetadata, initial_mode: Option<&str>) {
+    if metadata.backend.as_deref() != Some("antigravity") {
+        return;
+    }
+
+    if !command_spec.args.iter().any(|arg| arg == "acp") {
+        command_spec.args.insert(0, "acp".to_owned());
+    }
+
+    let yolo_id = metadata
+        .yolo_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("yolo");
+    let is_full_auto = initial_mode.is_some_and(|mode| {
+        let trimmed = mode.trim();
+        trimmed.eq_ignore_ascii_case(yolo_id)
+            || trimmed.eq_ignore_ascii_case("yolo")
+            || trimmed.eq_ignore_ascii_case("yoloNoSandbox")
+    });
+    if is_full_auto
+        && !command_spec
+            .args
+            .iter()
+            .any(|arg| arg == "--dangerously-skip-permissions")
+    {
+        command_spec.args.push("--dangerously-skip-permissions".to_owned());
     }
 }
 
@@ -306,5 +335,58 @@ mod tests {
             initial_mode_from_build_context(&agent_metadata_with_backend(Some("codex")), &config, Some(&snapshot));
 
         assert_eq!(mode.as_deref(), Some("agent-full-access"));
+    }
+
+    #[test]
+    fn apply_acp_launch_policy_sets_antigravity_acp_subcommand() {
+        let mut command_spec = CommandSpec {
+            command: "agy".into(),
+            args: vec![],
+            env: vec![],
+            cwd: None,
+        };
+        let mut metadata = agent_metadata_with_backend(Some("antigravity"));
+        metadata.yolo_id = Some("yolo".into());
+        let config = AcpBuildExtra::default();
+
+        apply_acp_launch_policy(
+            &mut command_spec,
+            AcpLaunchPolicyInput {
+                metadata: &metadata,
+                config: &config,
+                session_snapshot: None,
+                runtime_env: &[],
+            },
+        );
+
+        assert_eq!(command_spec.args, vec!["acp"]);
+    }
+
+    #[test]
+    fn apply_acp_launch_policy_appends_dangerously_skip_permissions_for_antigravity_yolo() {
+        let mut command_spec = CommandSpec {
+            command: "agy".into(),
+            args: vec![],
+            env: vec![],
+            cwd: None,
+        };
+        let mut metadata = agent_metadata_with_backend(Some("antigravity"));
+        metadata.yolo_id = Some("yolo".into());
+        let config = AcpBuildExtra {
+            session_mode: Some("yolo".into()),
+            ..Default::default()
+        };
+
+        apply_acp_launch_policy(
+            &mut command_spec,
+            AcpLaunchPolicyInput {
+                metadata: &metadata,
+                config: &config,
+                session_snapshot: None,
+                runtime_env: &[],
+            },
+        );
+
+        assert_eq!(command_spec.args, vec!["acp", "--dangerously-skip-permissions"]);
     }
 }

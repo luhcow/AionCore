@@ -92,6 +92,12 @@ no synchronous wait on the other side.
 
 Optional stdin filters: `q` (name filter), `project_id`, `limit`, `cursor`.
 
+> **High-trust multi-user collaboration**: When high-trust collaboration is
+> enabled on a multi-user server, `"$AIONUI_HELPER_BIN" session list` may also
+> include teammates' conversations (annotated with owner username, e.g.
+> `[alice] ...`) that can be messaged directly by id via
+> `"$AIONUI_HELPER_BIN" session send-message`.
+
 ## Cross-workspace rule
 
 When `workspace` is not `same`, the other conversation runs in a different

@@ -1868,6 +1868,133 @@ pub async fn build_antigravity_instance(
     Ok(crate::agent_task::AgentInstance::Session(task))
 }
 
+/// Build an Antigravity (`agy acp`) `SessionAgentTask` backed by `AcpConnection`
+/// (`aionui-session`'s `AcpSessionBackend`), unlocking persistent ACP sessions,
+/// mid-turn `Command::Steer` + `superseded` handover, and native image blocks.
+pub async fn build_antigravity_acp_instance(
+    inputs: SessionBuildInputs<'_>,
+    command_spec: aionui_common::CommandSpec,
+    spawner: Arc<dyn aionui_process::Spawner>,
+) -> Result<crate::agent_task::AgentInstance, AgentError> {
+    use aionui_session::{AcpConnection, BackendConnection, McpServerSpec, SessionConfig, SessionInit, SessionSpec};
+
+    let SessionBuildInputs {
+        conversation_id,
+        user_id,
+        workspace,
+        config,
+        metadata,
+        skill_delivery,
+        session_snapshot,
+        backend_session_id,
+        mcp_server_repo,
+        runtime_env: _,
+        broadcaster,
+        catalog_writeback,
+        acp_session_repo,
+        prompt_dump_dir: _,
+        permission_hook_body: _,
+    } = inputs;
+
+    let (spec, mut mode, model) =
+        spec_mode_model(&conversation_id, backend_session_id, config, session_snapshot, metadata);
+
+    // `yolo` is AionUi's sentinel for `--dangerously-skip-permissions` (already
+    // applied onto `command_spec.args` by `apply_acp_launch_policy`), not one of
+    // `agy acp`'s wire modes. Suppress it from `SessionConfig.mode` so startup
+    // reconciliation never sends an invalid `session/set_mode { modeId: "yolo" }`.
+    let yolo_id = metadata
+        .yolo_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("yolo");
+    if mode.as_deref().is_some_and(|m| {
+        m.eq_ignore_ascii_case(yolo_id) || m.eq_ignore_ascii_case("yolo") || m.eq_ignore_ascii_case("yoloNoSandbox")
+    }) {
+        mode = None;
+    }
+
+    let mut neutral = match mcp_server_repo {
+        Some(repo) => {
+            crate::mcp_resolve::resolve_session_mcp_servers(
+                repo.as_ref(),
+                &user_id,
+                config.mcp_server_ids.as_deref(),
+                &conversation_id,
+                broadcaster.clone(),
+            )
+            .await
+        }
+        None => Vec::new(),
+    };
+    neutral.retain(|server| server.name != TEAM_MCP_SERVER_NAME);
+    neutral.extend(
+        config
+            .session_mcp_servers
+            .iter()
+            .filter(|server| server.name != TEAM_MCP_SERVER_NAME)
+            .cloned(),
+    );
+    let mut mcp_servers: Vec<McpServerSpec> = neutral.iter().map(session_server_to_spec).collect();
+    if let Some(cfg) = config.team_mcp_stdio_config.as_ref() {
+        let mut coordination = vec![team_mcp_server_spec(cfg)];
+        coordination.append(&mut mcp_servers);
+        mcp_servers = coordination;
+    }
+
+    let init = SessionInit {
+        mcp_servers,
+        skills: config.skills.clone(),
+        preset_context: skill_delivery
+            .injected_prefix
+            .clone()
+            .or_else(|| config.preset_context.clone()),
+        skill_view_skills_dir: skill_delivery.plan.protocol_skills_root.clone(),
+        skill_dirs: skill_delivery.skill_dirs.clone(),
+        session_snapshot: None,
+        resume: matches!(spec, SessionSpec::Resume { .. }),
+    };
+
+    let mut session_config = SessionConfig {
+        cwd: Some(workspace.clone()),
+        model,
+        mode,
+        init,
+        supports_prompt_steer: true,
+        ..Default::default()
+    };
+    session_config.spawn_env = command_spec.env.clone();
+
+    let backend = AcpConnection::new(spawner, command_spec)
+        .with_supports_prompt_steer(true)
+        .open_session(spec, session_config)
+        .await
+        .map_err(|e| match e {
+            aionui_session::BackendError::WorkspaceUnavailable(path) => {
+                AgentError::workspace_path_runtime_unavailable(path)
+            }
+            e => AgentError::bad_gateway(format!("open antigravity acp session: {e}")),
+        })?;
+
+    if let Some((agent_id, catalog_tx)) = catalog_writeback {
+        spawn_catalog_writeback(agent_id, user_id.clone(), backend.clone(), catalog_tx);
+    }
+
+    let task = SessionAgentTask::new_with_preload(
+        metadata.agent_type,
+        conversation_id,
+        user_id,
+        workspace,
+        backend,
+        acp_session_repo,
+        &metadata.handshake,
+        None,
+        Some(broadcaster),
+    );
+    Ok(crate::agent_task::AgentInstance::Session(task))
+}
+
 /// claude/codex session started through the ACP factory is byte-equivalent to one
 /// started through the clean-slate registry.
 pub async fn build_session_instance(
@@ -10236,6 +10363,55 @@ mod force_kill_tests {
             );
             assert_eq!(IAgentTask::supports_midturn_delivery(task.as_ref()), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn acp_steer_task_supports_midturn_delivery_and_passes_images_on_steer() {
+        let fake = aionui_session::testing::FakeAgentIo::never_exits(Vec::new());
+        let captured = fake.captured_stdin();
+        let backend = aionui_session::AcpSessionBackend::build_with_io_steer("sess-acp-steer", Box::new(fake)).await;
+        backend.bind_for_test("acp-sid").await;
+        let backend: Arc<dyn SessionBackend> = Arc::new(backend);
+
+        let task = SessionAgentTask::new(
+            AgentType::Antigravity,
+            "conv-agy-acp".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            None,
+        );
+        assert!(IAgentTask::supports_midturn_delivery(task.as_ref()));
+        assert!(IAgentTask::prompt_media_caps(task.as_ref()).image);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let img_path = tmp.path().join("sample.png");
+        std::fs::write(&img_path, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        task.deliver_midturn(SendMessageData {
+            content: "look at this mid-turn".into(),
+            msg_id: "mid-1".into(),
+            turn_id: None,
+            files: vec![img_path.to_string_lossy().into_owned()],
+            inject_skills: vec![],
+        })
+        .await
+        .expect("deliver_midturn must succeed");
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let raw = String::from_utf8(captured.lock().await.clone()).unwrap();
+        let prompt_frame: serde_json::Value = raw
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .find(|f| f["method"] == "session/prompt")
+            .expect("session/prompt frame written");
+        let blocks = prompt_frame["params"]["prompt"].as_array().unwrap();
+        assert!(
+            blocks
+                .iter()
+                .any(|b| b["type"] == "image" && b["mimeType"] == "image/png"),
+            "ContentBlock::Image must pass through deliver_midturn to ACP session/prompt: {blocks:?}"
+        );
     }
 
     fn build_task_with_counter() -> (Arc<SessionAgentTask>, Arc<AtomicUsize>) {

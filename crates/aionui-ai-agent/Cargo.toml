@@ -65,6 +65,7 @@ aionui-common.workspace = true
 aionui-extension.workspace = true
 aionui-db.workspace = true
 aionui-process.workspace = true
+aionui-session = { workspace = true, features = ["test-support"] }
 uuid.workspace = true
 sqlx.workspace = true
 

@@ -139,6 +139,22 @@ fn data() -> Value {
                 }
             },
             {
+                "name": "channel",
+                "mode": "outbound-channel-messaging",
+                "description": "Send outbound text messages, images, or files through an enabled IM channel (e.g. WeChat) for the current user or another user under high-trust collab.",
+                "contract": "agent-facing-channel-cli",
+                "contract_command": "channel capabilities",
+                "invocation": "aioncore channel capabilities",
+                "runtime_required": ["AIONUI_BASE_URL", "AIONUI_CONVERSATION_ID", "AIONUI_USER_ID", "AIONUI_RUNTIME_TOKEN"],
+                "runtime_free_commands": ["channel capabilities"],
+                "safety": {
+                    "can_write": true,
+                    "runtime_token_required_for_call": true,
+                    "does_not_accept_identity_authority_from_stdin": true,
+                    "cross_user_requires_high_trust_collab": true
+                }
+            },
+            {
                 "name": "skills",
                 "mode": "read-only",
                 "description": "Read the skills enabled in THIS conversation: list them, get a skill's full body plus its absolute directory, and read its supplementary files.",
@@ -206,8 +222,8 @@ mod tests {
     use super::*;
     use crate::cli::Cli;
     use crate::commands::{
-        config_capabilities, conversation_capabilities, diagnose_capabilities, session_capabilities,
-        skills_capabilities, team_capabilities,
+        channel_capabilities, config_capabilities, conversation_capabilities, diagnose_capabilities,
+        session_capabilities, skills_capabilities, team_capabilities,
     };
 
     /// `capabilities` is its own entrypoint — `data()` declares it under
@@ -290,6 +306,7 @@ mod tests {
             ("team", team_capabilities::data()),
             ("session", session_capabilities::data()),
             ("conversation", conversation_capabilities::data()),
+            ("channel", channel_capabilities::data()),
             ("skills", skills_capabilities::data()),
         ] {
             let entry = domains

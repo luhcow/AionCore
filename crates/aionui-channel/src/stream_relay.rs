@@ -55,6 +55,17 @@ pub trait ChannelSender: Send + Sync {
         message_id: &str,
         message: UnifiedOutgoingMessage,
     ) -> Result<(), ChannelError>;
+
+    /// Best-effort typing indicator notification (`true` = start, `false` = stop).
+    async fn send_typing(
+        &self,
+        _owner_user_id: &str,
+        _plugin_id: &str,
+        _chat_id: &str,
+        _is_typing: bool,
+    ) -> Result<(), ChannelError> {
+        Ok(())
+    }
 }
 
 /// Relays agent stream events to an IM platform.
@@ -88,31 +99,117 @@ impl ChannelStreamRelay {
         let mut text_buffer = String::new();
         let mut has_content = false;
 
+        let typing_timeout = Duration::from_secs(2);
+        let mut typing_active = tokio::time::timeout(
+            typing_timeout,
+            self.sender.send_typing(
+                &self.config.owner_user_id,
+                &self.config.plugin_id,
+                &self.config.chat_id,
+                true,
+            ),
+        )
+        .await
+        .map(|r| r.is_ok())
+        .unwrap_or(false);
+
+        let mut typing_interval = tokio::time::interval(Duration::from_secs(5));
+        typing_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate zero-delay first tick so repeats occur every 5s.
+        typing_interval.tick().await;
+
         loop {
-            match rx.recv().await {
-                Ok(event) => match ChannelMessageService::process_stream_event(&event) {
-                    Some(StreamAction::AppendText(chunk)) => {
-                        text_buffer.push_str(&chunk);
-                        has_content = true;
+            tokio::select! {
+                _ = typing_interval.tick(), if typing_active => {
+                    let ok = tokio::time::timeout(
+                        typing_timeout,
+                        self.sender.send_typing(
+                            &self.config.owner_user_id,
+                            &self.config.plugin_id,
+                            &self.config.chat_id,
+                            true,
+                        ),
+                    )
+                    .await
+                    .map(|r| r.is_ok())
+                    .unwrap_or(false);
+                    if !ok {
+                        typing_active = false;
                     }
-                    Some(StreamAction::Thinking(_)) => {}
-                    Some(StreamAction::ToolCall { .. }) if has_content && !text_buffer.trim().is_empty() => {
-                        let formatted = format_text_for_platform(&text_buffer, self.config.platform);
-                        let flush_msg = ChannelMessageService::build_streaming_message(&formatted);
-                        let _ = self
-                            .sender
-                            .send_message(
-                                &self.config.owner_user_id,
-                                &self.config.plugin_id,
-                                &self.config.chat_id,
-                                flush_msg,
-                            )
-                            .await;
-                        text_buffer.clear();
-                        has_content = false;
-                    }
-                    Some(StreamAction::ToolCall { .. }) => {}
-                    Some(StreamAction::Finish) => {
+                }
+                recv_res = rx.recv() => match recv_res {
+                    Ok(event) => match ChannelMessageService::process_stream_event(&event) {
+                        Some(StreamAction::AppendText(chunk)) => {
+                            text_buffer.push_str(&chunk);
+                            has_content = true;
+                        }
+                        Some(StreamAction::Thinking(_)) => {}
+                        Some(StreamAction::ToolCall { .. }) if has_content && !text_buffer.trim().is_empty() => {
+                            let formatted = format_text_for_platform(&text_buffer, self.config.platform);
+                            let flush_msg = ChannelMessageService::build_streaming_message(&formatted);
+                            let _ = self
+                                .sender
+                                .send_message(
+                                    &self.config.owner_user_id,
+                                    &self.config.plugin_id,
+                                    &self.config.chat_id,
+                                    flush_msg,
+                                )
+                                .await;
+                            text_buffer.clear();
+                            has_content = false;
+                        }
+                        Some(StreamAction::ToolCall { .. }) => {}
+                        Some(StreamAction::Finish) => {
+                            if has_content && !text_buffer.trim().is_empty() {
+                                let formatted = format_text_for_platform(&text_buffer, self.config.platform);
+                                let final_msg = ChannelMessageService::build_final_message(&formatted);
+                                let _ = self
+                                    .sender
+                                    .send_message(
+                                        &self.config.owner_user_id,
+                                        &self.config.plugin_id,
+                                        &self.config.chat_id,
+                                        final_msg,
+                                    )
+                                    .await;
+                            }
+                            info!(
+                                plugin_id = %self.config.plugin_id,
+                                chat_id = %self.config.chat_id,
+                                text_len = text_buffer.len(),
+                                "channel stream relay finished (weixin)"
+                            );
+                            break;
+                        }
+                        Some(StreamAction::Error(msg)) => {
+                            let error_msg = UnifiedOutgoingMessage {
+                                message_type: OutgoingMessageType::Text,
+                                text: Some(format!("\u{274c} {msg}")),
+                                parse_mode: None,
+                                buttons: None,
+                                keyboard: None,
+                                image_url: None,
+                                file_url: None,
+                                file_name: None,
+                                media_actions: None,
+                                reply_to_message_id: None,
+                                silent: None,
+                            };
+                            let _ = self
+                                .sender
+                                .send_message(
+                                    &self.config.owner_user_id,
+                                    &self.config.plugin_id,
+                                    &self.config.chat_id,
+                                    error_msg,
+                                )
+                                .await;
+                            break;
+                        }
+                        None => {}
+                    },
+                    Err(broadcast::error::RecvError::Closed) => {
                         if has_content && !text_buffer.trim().is_empty() {
                             let formatted = format_text_for_platform(&text_buffer, self.config.platform);
                             let final_msg = ChannelMessageService::build_final_message(&formatted);
@@ -126,61 +223,26 @@ impl ChannelStreamRelay {
                                 )
                                 .await;
                         }
-                        info!(
-                            plugin_id = %self.config.plugin_id,
-                            chat_id = %self.config.chat_id,
-                            text_len = text_buffer.len(),
-                            "channel stream relay finished (weixin)"
-                        );
                         break;
                     }
-                    Some(StreamAction::Error(msg)) => {
-                        let error_msg = UnifiedOutgoingMessage {
-                            message_type: OutgoingMessageType::Text,
-                            text: Some(format!("\u{274c} {msg}")),
-                            parse_mode: None,
-                            buttons: None,
-                            keyboard: None,
-                            image_url: None,
-                            file_url: None,
-                            file_name: None,
-                            media_actions: None,
-                            reply_to_message_id: None,
-                            silent: None,
-                        };
-                        let _ = self
-                            .sender
-                            .send_message(
-                                &self.config.owner_user_id,
-                                &self.config.plugin_id,
-                                &self.config.chat_id,
-                                error_msg,
-                            )
-                            .await;
-                        break;
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        warn!(lagged = n, "channel stream relay lagged (weixin)");
                     }
-                    None => {}
-                },
-                Err(broadcast::error::RecvError::Closed) => {
-                    if has_content && !text_buffer.trim().is_empty() {
-                        let formatted = format_text_for_platform(&text_buffer, self.config.platform);
-                        let final_msg = ChannelMessageService::build_final_message(&formatted);
-                        let _ = self
-                            .sender
-                            .send_message(
-                                &self.config.owner_user_id,
-                                &self.config.plugin_id,
-                                &self.config.chat_id,
-                                final_msg,
-                            )
-                            .await;
-                    }
-                    break;
-                }
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!(lagged = n, "channel stream relay lagged (weixin)");
                 }
             }
+        }
+
+        if typing_active {
+            let _ = tokio::time::timeout(
+                typing_timeout,
+                self.sender.send_typing(
+                    &self.config.owner_user_id,
+                    &self.config.plugin_id,
+                    &self.config.chat_id,
+                    false,
+                ),
+            )
+            .await;
         }
 
         debug!(

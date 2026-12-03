@@ -63,6 +63,13 @@ pub trait ChannelPlugin: Send + Sync {
         message: UnifiedOutgoingMessage,
     ) -> Result<(), ChannelError>;
 
+    /// Send a best-effort typing indicator to a chat (`true` = start, `false` = stop).
+    ///
+    /// Platforms that do not support typing indicators keep the default no-op.
+    async fn send_typing(&self, _chat_id: &str, _is_typing: bool) -> Result<(), ChannelError> {
+        Ok(())
+    }
+
     /// Number of currently active (chatting) users on this plugin.
     fn active_user_count(&self) -> usize;
 

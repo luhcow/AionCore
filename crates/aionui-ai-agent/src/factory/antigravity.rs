@@ -42,6 +42,29 @@ pub(super) async fn build(
     build_context: AntigravitySessionBuildContext,
     ctx: FactoryContext,
 ) -> Result<AgentInstance, AgentError> {
+    if !crate::factory::acp::is_antigravity_legacy_cli() {
+        return crate::factory::acp::build(
+            deps,
+            crate::session_context::AcpSessionBuildContext {
+                config: build_context.config,
+                team: build_context.team,
+                belongs_to_team: build_context.belongs_to_team,
+                session_id: build_context.session_id,
+                session_snapshot: build_context.session_snapshot,
+            },
+            ctx,
+        )
+        .await;
+    }
+
+    build_legacy(deps, build_context, ctx).await
+}
+
+pub(super) async fn build_legacy(
+    deps: Arc<AgentFactoryDeps>,
+    build_context: AntigravitySessionBuildContext,
+    ctx: FactoryContext,
+) -> Result<AgentInstance, AgentError> {
     let mut config = build_context.config;
 
     // Trust the catalog row over a client-supplied backend label, mirroring the

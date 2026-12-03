@@ -13,7 +13,8 @@
 //! `spawn_user_turn` and returns immediately; the latter awaits the whole turn
 //! and would let one target block the single drainer for minutes.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 use aionui_ai_agent::IWorkerTaskManager;
 use aionui_api_types::{
@@ -23,7 +24,7 @@ use aionui_api_types::{
 use aionui_common::constants::{AIONUI_SESSION_MESSAGE_END_MARKER, AIONUI_SESSION_MESSAGE_MARKER};
 use aionui_conversation::session_mentions::{team_id_from_extra_str, workspace_from_extra};
 use aionui_conversation::{ConversationError, ConversationService};
-use aionui_db::{IConversationRepository, ISettingsRepository};
+use aionui_db::{IConversationRepository, ISettingsRepository, IUserRepository, UserStatus};
 use aionui_realtime::EventBroadcaster;
 use async_trait::async_trait;
 use tokio::sync::Notify;
@@ -96,11 +97,35 @@ pub struct SessionMessageDeps {
 
 pub struct SessionMessageService {
     deps: SessionMessageDeps,
+    user_repo: RwLock<Option<Arc<dyn IUserRepository>>>,
+    high_trust_collab: AtomicBool,
 }
 
 impl SessionMessageService {
     pub fn new(deps: SessionMessageDeps) -> Self {
-        Self { deps }
+        Self {
+            deps,
+            user_repo: RwLock::new(None),
+            high_trust_collab: AtomicBool::new(crate::is_high_trust_collab()),
+        }
+    }
+
+    pub fn with_user_repo(&self, user_repo: Arc<dyn IUserRepository>) {
+        if let Ok(mut guard) = self.user_repo.write() {
+            *guard = Some(user_repo);
+        }
+    }
+
+    pub fn with_high_trust_collab(&self, enabled: bool) {
+        self.high_trust_collab.store(enabled, Ordering::Relaxed);
+    }
+
+    fn user_repo(&self) -> Option<Arc<dyn IUserRepository>> {
+        self.user_repo.read().ok().and_then(|guard| guard.clone())
+    }
+
+    fn is_high_trust_collab(&self) -> bool {
+        self.high_trust_collab.load(Ordering::Relaxed)
     }
 
     pub fn queue(&self) -> &Arc<DeliveryQueue> {
@@ -210,17 +235,7 @@ impl SessionMessageService {
         if to == from_conversation_id {
             return Err(SessionMessageError::TargetIsSelf { id: to.to_owned() });
         }
-        let target = self
-            .deps
-            .conversation_repo
-            .get(user_id, to)
-            .await
-            .map_err(|error| SessionMessageError::TransportUnavailable {
-                reason: error.to_string(),
-            })?
-            // Scoped by user_id, so another user's id lands here: 404, not 403
-            // — refuse without leaking that the id exists.
-            .ok_or_else(|| SessionMessageError::TargetNotFound { id: to.to_owned() })?;
+        let (target_user_id, target) = self.resolve_target(user_id, to).await?;
         if team_id_from_extra_str(&target.extra).is_some() {
             return Err(SessionMessageError::TargetIsTeam { id: to.to_owned() });
         }
@@ -236,7 +251,7 @@ impl SessionMessageService {
         );
         let content = compose_delivery_content(&block, &req.message);
 
-        match self.deliver_now(user_id, to, content.clone()).await {
+        match self.deliver_now(&target_user_id, to, content.clone()).await {
             Ok(sent) => {
                 info!(
                     from_conversation_id,
@@ -261,7 +276,7 @@ impl SessionMessageService {
                 // bytes verbatim rather than rebuilding anything.
                 self.deps.queue.push(PendingDelivery {
                     to: to.to_owned(),
-                    user_id: user_id.to_owned(),
+                    user_id: target_user_id,
                     from_conversation_id: from_conversation_id.to_owned(),
                     message: content,
                     expires_at_ms: self.deps.queue.clock().now_ms() + TTL_MS,
@@ -336,6 +351,52 @@ impl SessionMessageService {
             .ok_or_else(|| SessionMessageError::TransportUnavailable {
                 reason: format!("sender conversation missing: {from_conversation_id}"),
             })
+    }
+
+    async fn resolve_target(
+        &self,
+        caller_user_id: &str,
+        to: &str,
+    ) -> Result<(String, aionui_db::models::ConversationRow), SessionMessageError> {
+        if let Some(target) = self
+            .deps
+            .conversation_repo
+            .get(caller_user_id, to)
+            .await
+            .map_err(|error| SessionMessageError::TransportUnavailable {
+                reason: error.to_string(),
+            })?
+        {
+            return Ok((caller_user_id.to_owned(), target));
+        }
+
+        if self.is_high_trust_collab()
+            && let Some(user_repo) = self.user_repo()
+        {
+            let users = user_repo
+                .list_users()
+                .await
+                .map_err(|error| SessionMessageError::TransportUnavailable {
+                    reason: error.to_string(),
+                })?;
+            for user in users {
+                if user.status != UserStatus::Active || user.id == caller_user_id {
+                    continue;
+                }
+                if let Some(target) = self.deps.conversation_repo.get(&user.id, to).await.map_err(|error| {
+                    SessionMessageError::TransportUnavailable {
+                        reason: error.to_string(),
+                    }
+                })? {
+                    return Ok((user.id, target));
+                }
+            }
+        }
+
+        // Scoped by user_id when high-trust collab is off (or target does not
+        // exist on any active user): 404, not 403 — refuse without leaking
+        // that the id exists.
+        Err(SessionMessageError::TargetNotFound { id: to.to_owned() })
     }
 
     /// One attempt through the human send path. `content` already carries the

@@ -120,6 +120,9 @@ pub(crate) enum Command {
     /// Agent-facing conversation CLI: create a new conversation for this user
     /// that inherits (or overrides) the current conversation's setup.
     Conversation(ConversationArgs),
+    /// Agent-facing outbound channel CLI: send text, images, or files through an
+    /// enabled channel (e.g. WeChat).
+    Channel(ChannelArgs),
     /// Agent-facing read-only runtime CLI for THIS conversation's skills.
     /// Channel A of skill delivery: a normal tool call instead of the
     /// `[LOAD_SKILL]` text-protocol round trip.
@@ -164,6 +167,7 @@ impl Command {
             Self::Team(_) => "team",
             Self::Session(_) => "session",
             Self::Conversation(_) => "conversation",
+            Self::Channel(_) => "channel",
             Self::Skills(_) => "skills",
             Self::AntigravityHook => "antigravity-hook",
             Self::McpTeamStdio => "mcp-team-stdio",
@@ -260,6 +264,44 @@ pub(crate) enum ConversationCommand {
     Create,
     #[command(external_subcommand)]
     Unknown(Vec<OsString>),
+}
+
+#[derive(Args, Debug, Clone)]
+pub(crate) struct ChannelArgs {
+    #[command(subcommand)]
+    pub command: ChannelCommand,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum ChannelCommand {
+    /// Print the agent-readable channel CLI capability contract.
+    Capabilities,
+    /// Send a text message, image, or file through an enabled channel.
+    Send(ChannelSendArgs),
+    #[command(external_subcommand)]
+    Unknown(Vec<OsString>),
+}
+
+#[derive(Args, Debug, Clone)]
+pub(crate) struct ChannelSendArgs {
+    /// Target user: "current" (default) or "<username>".
+    #[arg(long)]
+    pub to: Option<String>,
+    /// Channel platform (e.g. "weixin"). Defaults to "weixin".
+    #[arg(long)]
+    pub platform: Option<String>,
+    /// Explicit channel chat_id override.
+    #[arg(long)]
+    pub chat_id: Option<String>,
+    /// Text message body.
+    #[arg(long)]
+    pub text: Option<String>,
+    /// Local image file path to send.
+    #[arg(long)]
+    pub image: Option<String>,
+    /// Local file path to send.
+    #[arg(long)]
+    pub file: Option<String>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -1119,6 +1161,57 @@ mod tests {
             parse_session_command(&["aioncore", "session", "definitely-not-a-command"]).is_none(),
             "the guard above only works if an unwired path resolves to Unknown"
         );
+    }
+
+    #[test]
+    fn channel_cli_accepts_capabilities_and_send_flags_or_stdin() {
+        let cap = Cli::try_parse_from(["aioncore", "channel", "capabilities"]).unwrap();
+        assert!(matches!(
+            cap.command,
+            Some(Command::Channel(super::ChannelArgs {
+                command: super::ChannelCommand::Capabilities
+            }))
+        ));
+
+        let send_flags = Cli::try_parse_from([
+            "aioncore",
+            "channel",
+            "send",
+            "--to",
+            "bob",
+            "--platform",
+            "weixin",
+            "--chat-id",
+            "c1",
+            "--text",
+            "hi",
+            "--image",
+            "/tmp/a.png",
+            "--file",
+            "/tmp/b.pdf",
+        ])
+        .unwrap();
+        match send_flags.command {
+            Some(Command::Channel(super::ChannelArgs {
+                command: super::ChannelCommand::Send(args),
+            })) => {
+                assert_eq!(args.to.as_deref(), Some("bob"));
+                assert_eq!(args.platform.as_deref(), Some("weixin"));
+                assert_eq!(args.chat_id.as_deref(), Some("c1"));
+                assert_eq!(args.text.as_deref(), Some("hi"));
+                assert_eq!(args.image.as_deref(), Some("/tmp/a.png"));
+                assert_eq!(args.file.as_deref(), Some("/tmp/b.pdf"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let send_stdin = Cli::try_parse_from(["aioncore", "channel", "send"]).unwrap();
+        assert!(matches!(
+            send_stdin.command,
+            Some(Command::Channel(super::ChannelArgs {
+                command: super::ChannelCommand::Send(_)
+            }))
+        ));
     }
 
     fn parse_conversation_command(argv: &[&str]) -> Option<ConversationCommand> {

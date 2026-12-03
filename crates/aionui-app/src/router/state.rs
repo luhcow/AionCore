@@ -197,6 +197,7 @@ pub struct ChannelOrchestratorComponents {
     pub manager: Arc<aionui_channel::manager::ChannelManager>,
     pub plugin_factory: Arc<aionui_channel::manager::PluginFactory>,
     pub owner_user_id: Option<String>,
+    pub restore_owner_user_ids: Vec<String>,
 }
 
 /// Build all default `ModuleStates` from application services.
@@ -391,13 +392,22 @@ pub fn build_skill_runtime_state(services: &AppServices) -> SkillRuntimeRouterSt
 }
 
 pub fn build_session_message_state(services: &AppServices) -> SessionMessageRouterState {
+    let high_trust = aionui_session_message::is_high_trust_collab();
+    services
+        .session_message_service
+        .with_user_repo(services.user_repo.clone());
+    services.session_message_service.with_high_trust_collab(high_trust);
     let state = SessionMessageRouterState {
         service: services.session_message_service.clone(),
-        targets: Arc::new(MentionableTargets::new(
-            services.conversation_repo.clone(),
-            // `ProjectService` is `#[derive(Clone)]` and cheap to clone.
-            Arc::new(services.project_service.clone()),
-        )),
+        targets: Arc::new(
+            MentionableTargets::new(
+                services.conversation_repo.clone(),
+                // `ProjectService` is `#[derive(Clone)]` and cheap to clone.
+                Arc::new(services.project_service.clone()),
+            )
+            .with_user_repo(services.user_repo.clone())
+            .with_high_trust_collab(high_trust),
+        ),
         runtime_token_service: services.runtime_token_service.clone(),
     };
 
@@ -758,6 +768,47 @@ async fn startup_channel_owner_user_id(services: &AppServices) -> Option<String>
     Some(owner_user_id)
 }
 
+async fn startup_restore_owner_user_ids(
+    services: &AppServices,
+    repo: &Arc<dyn aionui_db::IChannelRepository>,
+    primary_owner_user_id: Option<&str>,
+) -> Vec<String> {
+    if services.identity_mode == IdentityMode::AionPro {
+        return Vec::new();
+    }
+
+    let mut disabled = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut owners = Vec::new();
+
+    if let Ok(users) = services.user_repo.list_users().await {
+        for user in users {
+            if user.status == aionui_db::UserStatus::Disabled {
+                disabled.insert(user.id);
+            } else if seen.insert(user.id.clone()) {
+                owners.push(user.id);
+            }
+        }
+    }
+
+    if let Ok(plugin_owners) = repo.list_enabled_plugin_owners().await {
+        for uid in plugin_owners {
+            if !disabled.contains(&uid) && seen.insert(uid.clone()) {
+                owners.push(uid);
+            }
+        }
+    }
+
+    if let Some(primary) = primary_owner_user_id
+        && !disabled.contains(primary)
+        && seen.insert(primary.to_owned())
+    {
+        owners.push(primary.to_owned());
+    }
+
+    owners
+}
+
 /// Build the default `ChannelRouterState` and orchestrator components.
 pub async fn build_channel_state(
     services: &AppServices,
@@ -773,13 +824,16 @@ pub async fn build_channel_state(
     let (message_tx, message_rx) = tokio::sync::mpsc::channel(256);
     let (confirm_tx, confirm_rx) = tokio::sync::mpsc::channel(256);
 
-    let manager = Arc::new(aionui_channel::manager::ChannelManager::new(
-        repo.clone(),
-        services.event_bus.clone(),
-        encryption_key,
-        message_tx,
-        confirm_tx,
-    ));
+    let manager = Arc::new(
+        aionui_channel::manager::ChannelManager::new(
+            repo.clone(),
+            services.event_bus.clone(),
+            encryption_key,
+            message_tx,
+            confirm_tx,
+        )
+        .with_data_dir(services.data_dir.clone()),
+    );
 
     let pairing_service = Arc::new(aionui_channel::pairing::PairingService::new(
         repo.clone(),
@@ -794,6 +848,8 @@ pub async fn build_channel_state(
     // Build channel settings service for per-plugin agent/model configuration.
     let channel_settings = build_channel_settings_service(services, generated_assistant_materializer);
     let startup_owner_user_id = startup_channel_owner_user_id(services).await;
+    let restore_owner_user_ids =
+        startup_restore_owner_user_ids(services, &repo, startup_owner_user_id.as_deref()).await;
 
     // Build orchestrator dependencies
     let action_executor = Arc::new(aionui_channel::action::ActionExecutor::new(
@@ -820,6 +876,8 @@ pub async fn build_channel_state(
         plugin_factory: Arc::clone(&plugin_factory),
         settings_service: channel_settings,
         extension_registry,
+        user_repo: services.user_repo.clone(),
+        runtime_token_service: services.runtime_token_service.clone(),
     };
 
     let components = ChannelOrchestratorComponents {
@@ -829,6 +887,7 @@ pub async fn build_channel_state(
         manager,
         plugin_factory,
         owner_user_id: startup_owner_user_id,
+        restore_owner_user_ids,
     };
 
     (state, components)
