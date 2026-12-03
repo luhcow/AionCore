@@ -1,35 +1,59 @@
+use std::net::{IpAddr, SocketAddr};
+
+use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Request, header};
 
 use aionui_common::constants::COOKIE_NAME;
 
-/// Extract the client IP address from request headers.
+fn parse_ip_header(value: Option<&str>) -> Option<IpAddr> {
+    value?.trim().parse::<IpAddr>().ok()
+}
+
+fn trust_proxy_headers_enabled() -> bool {
+    std::env::var("AIONUI_TRUST_PROXY")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Extract the client IP address from request extensions / headers.
 ///
-/// Priority: `X-Forwarded-For` (first IP) > `X-Real-IP` > `"unknown"`.
+/// When `ConnectInfo<SocketAddr>` is attached (all live `axum::serve`
+/// connections), forwarded headers (`X-Forwarded-For` / `X-Real-IP`) are only
+/// trusted from loopback peers (such as the local `aionui-static-proxy`, which
+/// strips and overwrites them) or when `AIONUI_TRUST_PROXY=true`. Direct
+/// non-loopback peers cannot spoof their IP for rate-limit bypass.
 pub fn extract_client_ip<B>(request: &Request<B>) -> String {
+    if let Some(ConnectInfo(addr)) = request.extensions().get::<ConnectInfo<SocketAddr>>() {
+        let peer_ip = addr.ip();
+        if (peer_ip.is_loopback() || trust_proxy_headers_enabled())
+            && let Some(forwarded_ip) = extract_valid_ip_from_headers(request.headers())
+        {
+            return forwarded_ip.to_string();
+        }
+        return peer_ip.to_string();
+    }
     extract_client_ip_from_headers(request.headers())
+}
+
+fn extract_valid_ip_from_headers(headers: &HeaderMap) -> Option<IpAddr> {
+    if let Some(forwarded) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+        && let Some(ip) = parse_ip_header(forwarded.split(',').next())
+    {
+        return Some(ip);
+    }
+
+    if let Some(ip) = parse_ip_header(headers.get("x-real-ip").and_then(|v| v.to_str().ok())) {
+        return Some(ip);
+    }
+
+    None
 }
 
 /// Extract client IP from a `HeaderMap` directly.
 pub fn extract_client_ip_from_headers(headers: &HeaderMap) -> String {
-    // X-Forwarded-For: client, proxy1, proxy2
-    if let Some(forwarded) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-        && let Some(first_ip) = forwarded.split(',').next()
-    {
-        let ip = first_ip.trim();
-        if !ip.is_empty() {
-            return ip.to_owned();
-        }
-    }
-
-    // X-Real-IP
-    if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-        let ip = real_ip.trim();
-        if !ip.is_empty() {
-            return ip.to_owned();
-        }
-    }
-
-    "unknown".to_owned()
+    extract_valid_ip_from_headers(headers)
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "unknown".to_owned())
 }
 
 /// Extract bearer token from HTTP request headers.
@@ -128,6 +152,37 @@ mod tests {
     fn ip_fallback_to_unknown() {
         let headers = HeaderMap::new();
         assert_eq!(extract_client_ip_from_headers(&headers), "unknown");
+    }
+
+    #[test]
+    fn ip_rejects_malformed_forwarded_for_and_falls_back_to_real_ip() {
+        let headers = headers_with(&[("x-forwarded-for", "not-an-ip"), ("x-real-ip", "10.0.0.1")]);
+        assert_eq!(extract_client_ip_from_headers(&headers), "10.0.0.1");
+    }
+
+    #[test]
+    fn direct_non_loopback_peer_cannot_spoof_forwarded_for() {
+        let mut req = Request::builder()
+            .uri("/login")
+            .header("x-forwarded-for", "203.0.113.99")
+            .header("x-real-ip", "203.0.113.88")
+            .body(())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([198, 51, 100, 10], 54321))));
+        assert_eq!(extract_client_ip(&req), "198.51.100.10");
+    }
+
+    #[test]
+    fn loopback_proxy_peer_honors_valid_forwarded_for() {
+        let mut req = Request::builder()
+            .uri("/login")
+            .header("x-forwarded-for", "198.51.100.42")
+            .body(())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))));
+        assert_eq!(extract_client_ip(&req), "198.51.100.42");
     }
 
     // --- extract_token_from_headers ---
