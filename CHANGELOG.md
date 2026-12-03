@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.3](https://github.com/luhcow/AionCore/compare/v0.2.2...v0.2.3) (2026-12-03)
+
+
+### Features
+
+* **acp:** add MiniMax Code as a builtin Registry npx agent ([#990](https://github.com/luhcow/AionCore/issues/990)) ([0268ceb](https://github.com/luhcow/AionCore/commit/0268ceb03273ffbe884e28b958882c421cbf4f38))
+* add Phase 1-4 WeChat channel media, ACP steer/collab, and session-message enhancements ([56b99dc](https://github.com/luhcow/AionCore/commit/56b99dca94652abe7e47edeb04707a909a29d302))
+
+
+### Bug Fixes
+
+* **auth:** prevent X-Forwarded-For spoofing in client IP extraction ([096ff8b](https://github.com/luhcow/AionCore/commit/096ff8b2b9b94b76c1747ff30a12f7fb8c21daf3))
+* **session-agent:** seed caps fallback at build so the catalog push carries the spawn model ([#1019](https://github.com/luhcow/AionCore/issues/1019)) ([8ebe75f](https://github.com/luhcow/AionCore/commit/8ebe75f38e60822c2a5eb3e47319e7808286c116))
+
 ## [0.2.2](https://github.com/iOfficeAI/AionCore/compare/v0.2.1...v0.2.2) (2026-09-09)
 
 
