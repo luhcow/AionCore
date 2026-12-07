@@ -1009,13 +1009,17 @@ fn build_handoff_status_response(
 /// 1. Restrict strictly to `owner_user_id`'s sessions (and optional `platform` / `chat_id`).
 /// 2. Prefer a session currently bound to `caller_conversation_id`.
 /// 3. Otherwise prefer a session whose `home_conversation_id` equals `caller_conversation_id`.
-/// 4. Otherwise fall back to the most recently active matching session for `owner_user_id`.
+/// 4. When `require_caller_binding` is `true` and `caller_conversation_id` is `Some(_)`,
+///    reject unmatched runtime callers with `409 Conflict` so a stale or unrelated
+///    conversation cannot hijack or terminate another conversation's active handoff.
+/// 5. Otherwise fall back to the most recently active matching session for `owner_user_id`.
 async fn resolve_target_session(
     state: &ChannelRouterState,
     owner_user_id: &str,
     caller_conversation_id: Option<&str>,
     platform_filter: Option<&str>,
     chat_id_filter: Option<&str>,
+    require_caller_binding: bool,
 ) -> Result<ResolvedTargetSession, ApiError> {
     let normalized_platform = match platform_filter.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
@@ -1083,6 +1087,11 @@ async fn resolve_target_session(
                 platform: plat.clone(),
             });
         }
+        if require_caller_binding {
+            return Err(ApiError::Conflict(
+                "Current conversation is not bound to the target channel session".into(),
+            ));
+        }
     }
 
     let (session, platform) = candidates
@@ -1116,6 +1125,7 @@ async fn handoff_channel_inner(
         caller_conversation_id,
         req.platform.as_deref(),
         req.chat_id.as_deref(),
+        caller_conversation_id.is_some(),
     )
     .await?;
 
@@ -1139,6 +1149,7 @@ async fn return_channel_inner(
         caller_conversation_id,
         req.platform.as_deref(),
         req.chat_id.as_deref(),
+        caller_conversation_id.is_some(),
     )
     .await?;
 
@@ -1162,6 +1173,7 @@ async fn status_channel_inner(
         caller_conversation_id,
         query.platform.as_deref(),
         query.chat_id.as_deref(),
+        false,
     )
     .await?;
 
@@ -2689,5 +2701,293 @@ mod tests {
         let r_json = response_json(ret_resp).await;
         assert_eq!(r_json["data"]["is_handed_off"], false);
         assert_eq!(r_json["data"]["conversation_id"], "conv_home");
+    }
+
+    #[tokio::test]
+    async fn runtime_stale_or_unrelated_caller_cannot_return_or_hijack_active_handoff() {
+        let (state, pool, _sent, _tmp) = build_test_router_state_with_pool().await;
+        let owner = state.user_repo.create_user("owner_p1", "hash_p1").await.unwrap();
+        seed_test_conversation(&pool, &owner.id, "conv_home").await;
+        seed_test_conversation(&pool, &owner.id, "conv_news").await;
+        seed_test_conversation(&pool, &owner.id, "conv_code").await;
+        seed_test_conversation(&pool, &owner.id, "conv_unrelated").await;
+
+        state
+            .repo
+            .create_user(
+                &owner.id,
+                &aionui_db::models::AssistantUserRow {
+                    id: "au_wx".into(),
+                    owner_user_id: owner.id.clone(),
+                    platform_user_id: "wx_p1".into(),
+                    platform_type: "weixin".into(),
+                    display_name: None,
+                    authorized_at: 100,
+                    last_active: None,
+                    session_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .repo
+            .get_or_create_session(
+                &owner.id,
+                "au_wx",
+                "wx_chat",
+                &aionui_db::models::AssistantSessionRow {
+                    id: "sess_wx".into(),
+                    user_id: "au_wx".into(),
+                    agent_type: "acp".into(),
+                    conversation_id: Some("conv_home".into()),
+                    workspace: None,
+                    chat_id: Some("wx_chat".into()),
+                    created_at: 100,
+                    last_activity: 100,
+                    home_conversation_id: Some("conv_home".into()),
+                    idle_return_secs: None,
+                    handoff_updated_at: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let issue = |cid: &str| {
+            state
+                .runtime_token_service
+                .issue(
+                    &owner.id,
+                    cid,
+                    TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
+                    [RuntimeTokenScope::ConversationHelper],
+                )
+                .token
+        };
+        let home_token = issue("conv_home");
+        let news_token = issue("conv_news");
+        let code_token = issue("conv_code");
+        let unrelated_token = issue("conv_unrelated");
+
+        // 1. Router hands off WeChat to conv_news, then user returns home, then Router hands off to conv_code.
+        let r1 = call_runtime_route(
+            state.clone(),
+            "POST",
+            "/api/runtime/channel/handoff",
+            Some(&owner.id),
+            Some("conv_home"),
+            Some(&home_token),
+            Some(r#"{"to":"conv_news","idle_return_secs":300}"#.into()),
+        )
+        .await;
+        assert_eq!(r1.status(), StatusCode::OK);
+
+        state
+            .session_manager
+            .return_to_home(&owner.id, "sess_wx")
+            .await
+            .unwrap();
+
+        let r2 = call_runtime_route(
+            state.clone(),
+            "POST",
+            "/api/runtime/channel/handoff",
+            Some(&owner.id),
+            Some("conv_home"),
+            Some(&home_token),
+            Some(r#"{"to":"conv_code","idle_return_secs":600}"#.into()),
+        )
+        .await;
+        assert_eq!(r2.status(), StatusCode::OK);
+
+        // 2. Stale specialist conv_news finishes later and calls `return` (with or without explicit platform) -> 409 Conflict!
+        for body in [None, Some(r#"{"platform":"weixin"}"#.to_owned())] {
+            let stale_ret = call_runtime_route(
+                state.clone(),
+                "POST",
+                "/api/runtime/channel/return",
+                Some(&owner.id),
+                Some("conv_news"),
+                Some(&news_token),
+                body,
+            )
+            .await;
+            assert_eq!(stale_ret.status(), StatusCode::CONFLICT);
+        }
+
+        // 3. Stale specialist conv_news calling `handoff` -> 409 Conflict!
+        let stale_handoff = call_runtime_route(
+            state.clone(),
+            "POST",
+            "/api/runtime/channel/handoff",
+            Some(&owner.id),
+            Some("conv_news"),
+            Some(&news_token),
+            Some(r#"{"to":"conv_news"}"#.into()),
+        )
+        .await;
+        assert_eq!(stale_handoff.status(), StatusCode::CONFLICT);
+
+        // 4. Unrelated conversation calling `return` or `handoff` -> 409 Conflict!
+        let unrelated_ret = call_runtime_route(
+            state.clone(),
+            "POST",
+            "/api/runtime/channel/return",
+            Some(&owner.id),
+            Some("conv_unrelated"),
+            Some(&unrelated_token),
+            None,
+        )
+        .await;
+        assert_eq!(unrelated_ret.status(), StatusCode::CONFLICT);
+
+        let unrelated_handoff = call_runtime_route(
+            state.clone(),
+            "POST",
+            "/api/runtime/channel/handoff",
+            Some(&owner.id),
+            Some("conv_unrelated"),
+            Some(&unrelated_token),
+            Some(r#"{"to":"conv_unrelated"}"#.into()),
+        )
+        .await;
+        assert_eq!(unrelated_handoff.status(), StatusCode::CONFLICT);
+
+        // Active handoff to conv_code MUST remain completely intact!
+        let sess = state.repo.get_session(&owner.id, "sess_wx").await.unwrap().unwrap();
+        assert_eq!(sess.conversation_id.as_deref(), Some("conv_code"));
+        assert_eq!(sess.home_conversation_id.as_deref(), Some("conv_home"));
+
+        // 5. Read-only `status` from an unrelated caller still works without mutating.
+        let unrelated_status = call_runtime_route(
+            state.clone(),
+            "GET",
+            "/api/runtime/channel/status",
+            Some(&owner.id),
+            Some("conv_unrelated"),
+            Some(&unrelated_token),
+            None,
+        )
+        .await;
+        assert_eq!(unrelated_status.status(), StatusCode::OK);
+        let st_json = response_json(unrelated_status).await;
+        assert_eq!(st_json["data"]["conversation_id"], "conv_code");
+
+        // 6. Active specialist conv_code CAN cleanly return the session to conv_home.
+        let valid_ret = call_runtime_route(
+            state.clone(),
+            "POST",
+            "/api/runtime/channel/return",
+            Some(&owner.id),
+            Some("conv_code"),
+            Some(&code_token),
+            None,
+        )
+        .await;
+        assert_eq!(valid_ret.status(), StatusCode::OK);
+        let vr_json = response_json(valid_ret).await;
+        assert_eq!(vr_json["data"]["conversation_id"], "conv_home");
+        assert_eq!(vr_json["data"]["is_handed_off"], false);
+    }
+
+    #[tokio::test]
+    async fn runtime_stale_wechat_specialist_cannot_terminate_active_telegram_handoff() {
+        let (state, pool, _sent, _tmp) = build_test_router_state_with_pool().await;
+        let owner = state.user_repo.create_user("owner_p1_multi", "hash_p1m").await.unwrap();
+        seed_test_conversation(&pool, &owner.id, "conv_home_wx").await;
+        seed_test_conversation(&pool, &owner.id, "conv_home_tg").await;
+        seed_test_conversation(&pool, &owner.id, "conv_news_stale").await;
+        seed_test_conversation(&pool, &owner.id, "conv_ops_active").await;
+
+        for (au_id, plat_uid, plat) in [("au_wx", "wx_u", "weixin"), ("au_tg", "tg_u", "telegram")] {
+            state
+                .repo
+                .create_user(
+                    &owner.id,
+                    &aionui_db::models::AssistantUserRow {
+                        id: au_id.into(),
+                        owner_user_id: owner.id.clone(),
+                        platform_user_id: plat_uid.into(),
+                        platform_type: plat.into(),
+                        display_name: None,
+                        authorized_at: 100,
+                        last_active: None,
+                        session_id: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        // WeChat is already back at home; Telegram is actively handed off to conv_ops_active (newer).
+        state
+            .repo
+            .get_or_create_session(
+                &owner.id,
+                "au_wx",
+                "wx_chat",
+                &aionui_db::models::AssistantSessionRow {
+                    id: "sess_wx".into(),
+                    user_id: "au_wx".into(),
+                    agent_type: "acp".into(),
+                    conversation_id: Some("conv_home_wx".into()),
+                    workspace: None,
+                    chat_id: Some("wx_chat".into()),
+                    created_at: 100,
+                    last_activity: 200,
+                    home_conversation_id: Some("conv_home_wx".into()),
+                    idle_return_secs: None,
+                    handoff_updated_at: Some(150),
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .repo
+            .get_or_create_session(
+                &owner.id,
+                "au_tg",
+                "tg_chat",
+                &aionui_db::models::AssistantSessionRow {
+                    id: "sess_tg".into(),
+                    user_id: "au_tg".into(),
+                    agent_type: "acp".into(),
+                    conversation_id: Some("conv_ops_active".into()),
+                    workspace: None,
+                    chat_id: Some("tg_chat".into()),
+                    created_at: 100,
+                    last_activity: 9999,
+                    home_conversation_id: Some("conv_home_tg".into()),
+                    idle_return_secs: Some(600),
+                    handoff_updated_at: Some(9000),
+                },
+            )
+            .await
+            .unwrap();
+
+        let stale_token = state
+            .runtime_token_service
+            .issue(
+                &owner.id,
+                "conv_news_stale",
+                TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
+                [RuntimeTokenScope::ConversationHelper],
+            )
+            .token;
+
+        let resp = call_runtime_route(
+            state.clone(),
+            "POST",
+            "/api/runtime/channel/return",
+            Some(&owner.id),
+            Some("conv_news_stale"),
+            Some(&stale_token),
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        // Telegram active handoff MUST remain untouched.
+        let tg = state.repo.get_session(&owner.id, "sess_tg").await.unwrap().unwrap();
+        assert_eq!(tg.conversation_id.as_deref(), Some("conv_ops_active"));
     }
 }
