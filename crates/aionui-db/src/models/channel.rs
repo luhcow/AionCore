@@ -43,6 +43,7 @@ pub struct AssistantUserRow {
 /// Per-chat session linking an authorized user to a conversation.
 /// FK: user_id → assistant_users(id) ON DELETE CASCADE.
 /// FK: conversation_id → conversations(id) ON DELETE SET NULL.
+/// FK: home_conversation_id → conversations(id) ON DELETE SET NULL.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct AssistantSessionRow {
     pub id: String,
@@ -53,6 +54,15 @@ pub struct AssistantSessionRow {
     pub chat_id: Option<String>,
     pub created_at: TimestampMs,
     pub last_activity: TimestampMs,
+    /// Default home/router conversation ID for dynamic channel handoff.
+    #[serde(default)]
+    pub home_conversation_id: Option<String>,
+    /// Idle auto-return threshold in seconds (None or <= 0 disables auto-return).
+    #[serde(default)]
+    pub idle_return_secs: Option<i64>,
+    /// Timestamp (ms) of the most recent handoff or return state change.
+    #[serde(default)]
+    pub handoff_updated_at: Option<TimestampMs>,
 }
 
 /// Row mapping for the `assistant_pairing_codes` table.

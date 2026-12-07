@@ -58,6 +58,9 @@ fn make_session(id: &str, user_id: &str, chat_id: &str) -> AssistantSessionRow {
         chat_id: Some(chat_id.into()),
         created_at: now,
         last_activity: now,
+        home_conversation_id: None,
+        idle_return_secs: None,
+        handoff_updated_at: None,
     }
 }
 

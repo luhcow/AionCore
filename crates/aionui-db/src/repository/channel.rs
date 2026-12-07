@@ -74,6 +74,14 @@ pub trait IChannelRepository: Send + Sync {
     /// Returns a single session by id.
     async fn get_session(&self, owner_user_id: &str, id: &str) -> Result<Option<AssistantSessionRow>, DbError>;
 
+    /// Finds an existing session by user + chat without modifying `last_activity`.
+    async fn get_session_by_user_chat(
+        &self,
+        owner_user_id: &str,
+        channel_user_id: &str,
+        chat_id: &str,
+    ) -> Result<Option<AssistantSessionRow>, DbError>;
+
     /// Finds an existing session by user + chat, or creates a new one.
     /// If found, updates `last_activity` and returns the existing row.
     /// If not found, inserts `new_row` and returns it.
@@ -93,13 +101,24 @@ pub trait IChannelRepository: Send + Sync {
         last_activity: TimestampMs,
     ) -> Result<(), DbError>;
 
-    /// Updates the `conversation_id` of a session.
+    /// Updates the `conversation_id` of a session, also recording
+    /// `home_conversation_id` when it is not yet set.
     async fn update_session_conversation(
         &self,
         owner_user_id: &str,
         id: &str,
         conversation_id: &str,
     ) -> Result<(), DbError>;
+
+    /// Updates handoff routing fields (`conversation_id`, `home_conversation_id`,
+    /// `idle_return_secs`, `handoff_updated_at`, and `last_activity`) atomically,
+    /// returning the updated session row.
+    async fn update_session_handoff(
+        &self,
+        owner_user_id: &str,
+        id: &str,
+        params: &UpdateSessionHandoffParams,
+    ) -> Result<AssistantSessionRow, DbError>;
 
     /// Updates the `agent_type` of a session.
     async fn update_session_agent_type(&self, owner_user_id: &str, id: &str, agent_type: &str) -> Result<(), DbError>;
@@ -141,4 +160,25 @@ pub struct UpdatePluginStatusParams {
     pub status: Option<String>,
     pub last_connected: Option<TimestampMs>,
     pub enabled: Option<bool>,
+}
+
+/// Parameters for updating a channel session's handoff routing state.
+#[derive(Debug, Clone)]
+pub struct UpdateSessionHandoffParams {
+    /// New active conversation binding (`None` clears `conversation_id`, e.g. if home was deleted).
+    pub conversation_id: Option<String>,
+    /// Target `home_conversation_id` value. When `backfill_home_from_current` is true and
+    /// `home_conversation_id` is `None`, existing `home_conversation_id` is preserved or
+    /// backfilled from the previous `conversation_id`.
+    pub home_conversation_id: Option<String>,
+    /// When `true` and `home_conversation_id` is `None`, preserves existing
+    /// `home_conversation_id` or backfills it from the previous `conversation_id`.
+    /// When `false`, writes `home_conversation_id` verbatim (allowing explicit `NULL`).
+    pub backfill_home_from_current: bool,
+    /// Idle auto-return threshold in seconds (`None` disables idle auto-return).
+    pub idle_return_secs: Option<i64>,
+    /// Timestamp (ms) of this handoff/return transition.
+    pub handoff_updated_at: Option<TimestampMs>,
+    /// Updated `last_activity` timestamp (ms).
+    pub last_activity: TimestampMs,
 }

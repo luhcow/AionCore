@@ -852,12 +852,15 @@ pub async fn build_channel_state(
         startup_restore_owner_user_ids(services, &repo, startup_owner_user_id.as_deref()).await;
 
     // Build orchestrator dependencies
-    let action_executor = Arc::new(aionui_channel::action::ActionExecutor::new(
-        Arc::clone(&pairing_service),
-        Arc::clone(&session_manager),
-        Arc::clone(&channel_settings),
-        startup_owner_user_id.clone(),
-    ));
+    let action_executor = Arc::new(
+        aionui_channel::action::ActionExecutor::new(
+            Arc::clone(&pairing_service),
+            Arc::clone(&session_manager),
+            Arc::clone(&channel_settings),
+            startup_owner_user_id.clone(),
+        )
+        .with_runtime_state(services.conversation_service.runtime_state()),
+    );
 
     let message_service = build_channel_message_service(services, Arc::clone(&channel_settings)).await;
 
@@ -1491,6 +1494,9 @@ mod tests {
             chat_id: Some("wx-chat-state".to_owned()),
             created_at: 1,
             last_activity: 1,
+            home_conversation_id: None,
+            idle_return_secs: None,
+            handoff_updated_at: None,
         };
 
         let first = message_service

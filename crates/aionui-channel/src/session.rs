@@ -1,11 +1,32 @@
 use std::sync::Arc;
 
-use aionui_common::{generate_id, now_ms};
-use aionui_db::IChannelRepository;
+use aionui_common::{TimestampMs, generate_id, now_ms};
 use aionui_db::models::AssistantSessionRow;
+use aionui_db::{IChannelRepository, UpdateSessionHandoffParams};
 use tracing::{debug, info};
 
 use crate::error::ChannelError;
+
+/// Result of returning a channel session to its home conversation.
+#[derive(Debug, Clone)]
+pub struct ReturnToHomeResult {
+    pub session: AssistantSessionRow,
+    /// `true` if the session was actively handed off to another conversation
+    /// before this return call.
+    pub was_handed_off: bool,
+}
+
+/// Returns `true` when the session is currently routed to a conversation
+/// different from its recorded `home_conversation_id`.
+pub fn is_handed_off(session: &AssistantSessionRow) -> bool {
+    match (
+        session.conversation_id.as_deref(),
+        session.home_conversation_id.as_deref(),
+    ) {
+        (Some(current), Some(home)) => current != home,
+        _ => false,
+    }
+}
 
 /// Manages per-chat session isolation for channel users.
 ///
@@ -47,6 +68,9 @@ impl SessionManager {
             chat_id: Some(chat_id.to_owned()),
             created_at: now,
             last_activity: now,
+            home_conversation_id: None,
+            idle_return_secs: None,
+            handoff_updated_at: None,
         };
 
         let session = self
@@ -98,6 +122,9 @@ impl SessionManager {
             chat_id: Some(chat_id.to_owned()),
             created_at: now,
             last_activity: now,
+            home_conversation_id: None,
+            idle_return_secs: None,
+            handoff_updated_at: None,
         };
 
         let session = self
@@ -170,10 +197,24 @@ impl SessionManager {
         Ok(self.repo.get_session(owner_user_id, session_id).await?)
     }
 
+    /// Looks up an existing session for `(user_id, chat_id)` without updating `last_activity`.
+    pub async fn get_session_by_user_chat(
+        &self,
+        owner_user_id: &str,
+        user_id: &str,
+        chat_id: &str,
+    ) -> Result<Option<AssistantSessionRow>, ChannelError> {
+        Ok(self
+            .repo
+            .get_session_by_user_chat(owner_user_id, user_id, chat_id)
+            .await?)
+    }
+
     /// Persists the conversation binding for a session.
     ///
     /// Called after a new conversation is created for this session,
-    /// linking the session to its backing conversation in the database.
+    /// linking the session to its backing conversation in the database
+    /// (and recording `home_conversation_id` on initial bind).
     pub async fn bind_conversation(
         &self,
         owner_user_id: &str,
@@ -190,6 +231,274 @@ impl SessionManager {
             "session bound to conversation"
         );
         Ok(())
+    }
+
+    /// Hands off a channel session to `target_conversation_id` while preserving
+    /// its `home_conversation_id` and configuring an optional idle auto-return timeout.
+    pub async fn handoff_to(
+        &self,
+        owner_user_id: &str,
+        session_id: &str,
+        target_conversation_id: &str,
+        idle_return_secs: Option<i64>,
+    ) -> Result<AssistantSessionRow, ChannelError> {
+        self.handoff_to_at(
+            owner_user_id,
+            session_id,
+            target_conversation_id,
+            idle_return_secs,
+            now_ms(),
+        )
+        .await
+    }
+
+    /// Deterministic timestamp variant of [`Self::handoff_to`].
+    pub async fn handoff_to_at(
+        &self,
+        owner_user_id: &str,
+        session_id: &str,
+        target_conversation_id: &str,
+        idle_return_secs: Option<i64>,
+        now: TimestampMs,
+    ) -> Result<AssistantSessionRow, ChannelError> {
+        let existing = self
+            .repo
+            .get_session(owner_user_id, session_id)
+            .await?
+            .ok_or_else(|| ChannelError::SessionNotFound(session_id.to_owned()))?;
+
+        let effective_home = existing
+            .home_conversation_id
+            .as_deref()
+            .or(existing.conversation_id.as_deref());
+        let normalized_idle = if effective_home == Some(target_conversation_id) {
+            None
+        } else {
+            idle_return_secs.filter(|&secs| secs > 0)
+        };
+
+        let updated = self
+            .repo
+            .update_session_handoff(
+                owner_user_id,
+                session_id,
+                &UpdateSessionHandoffParams {
+                    conversation_id: Some(target_conversation_id.to_owned()),
+                    home_conversation_id: None,
+                    backfill_home_from_current: true,
+                    idle_return_secs: normalized_idle,
+                    handoff_updated_at: Some(now),
+                    last_activity: now,
+                },
+            )
+            .await?;
+
+        info!(
+            session_id = %updated.id,
+            conversation_id = ?updated.conversation_id,
+            home_conversation_id = ?updated.home_conversation_id,
+            idle_return_secs = ?updated.idle_return_secs,
+            "channel session handed off"
+        );
+        Ok(updated)
+    }
+
+    /// Immediately restores a channel session back to its `home_conversation_id`.
+    ///
+    /// Safe for legacy sessions where `home_conversation_id` is `NULL` (backfills
+    /// from `conversation_id` if never handed off, or clears `conversation_id` if
+    /// the recorded home conversation was deleted).
+    pub async fn return_to_home(
+        &self,
+        owner_user_id: &str,
+        session_id: &str,
+    ) -> Result<ReturnToHomeResult, ChannelError> {
+        self.return_to_home_at(owner_user_id, session_id, now_ms()).await
+    }
+
+    /// Deterministic timestamp variant of [`Self::return_to_home`].
+    pub async fn return_to_home_at(
+        &self,
+        owner_user_id: &str,
+        session_id: &str,
+        now: TimestampMs,
+    ) -> Result<ReturnToHomeResult, ChannelError> {
+        let existing = self
+            .repo
+            .get_session(owner_user_id, session_id)
+            .await?
+            .ok_or_else(|| ChannelError::SessionNotFound(session_id.to_owned()))?;
+
+        if let Some(home_id) = existing.home_conversation_id.clone() {
+            let was_handed_off = existing.conversation_id.as_deref() != Some(home_id.as_str());
+            let updated = self
+                .repo
+                .update_session_handoff(
+                    owner_user_id,
+                    session_id,
+                    &UpdateSessionHandoffParams {
+                        conversation_id: Some(home_id.clone()),
+                        home_conversation_id: Some(home_id),
+                        backfill_home_from_current: false,
+                        idle_return_secs: None,
+                        handoff_updated_at: Some(now),
+                        last_activity: now,
+                    },
+                )
+                .await?;
+            info!(
+                session_id = %updated.id,
+                home_conversation_id = ?updated.home_conversation_id,
+                was_handed_off,
+                "channel session returned to home conversation"
+            );
+            return Ok(ReturnToHomeResult {
+                session: updated,
+                was_handed_off,
+            });
+        }
+
+        // Home conversation was previously recorded via handoff, then deleted
+        // (ON DELETE SET NULL). Clear the active specialist binding so the next
+        // message creates a fresh home conversation.
+        if existing.handoff_updated_at.is_some() {
+            let was_handed_off = existing.conversation_id.is_some();
+            let updated = self
+                .repo
+                .update_session_handoff(
+                    owner_user_id,
+                    session_id,
+                    &UpdateSessionHandoffParams {
+                        conversation_id: None,
+                        home_conversation_id: None,
+                        backfill_home_from_current: false,
+                        idle_return_secs: None,
+                        handoff_updated_at: Some(now),
+                        last_activity: now,
+                    },
+                )
+                .await?;
+            info!(
+                session_id = %updated.id,
+                was_handed_off,
+                "channel session cleared after home conversation deletion"
+            );
+            return Ok(ReturnToHomeResult {
+                session: updated,
+                was_handed_off,
+            });
+        }
+
+        // Legacy session that has never been handed off: backfill home_conversation_id
+        // from conversation_id when present.
+        if let Some(current_id) = existing.conversation_id.clone() {
+            let updated = self
+                .repo
+                .update_session_handoff(
+                    owner_user_id,
+                    session_id,
+                    &UpdateSessionHandoffParams {
+                        conversation_id: Some(current_id.clone()),
+                        home_conversation_id: Some(current_id),
+                        backfill_home_from_current: false,
+                        idle_return_secs: None,
+                        handoff_updated_at: existing.handoff_updated_at,
+                        last_activity: now,
+                    },
+                )
+                .await?;
+            return Ok(ReturnToHomeResult {
+                session: updated,
+                was_handed_off: false,
+            });
+        }
+
+        Ok(ReturnToHomeResult {
+            session: existing,
+            was_handed_off: false,
+        })
+    }
+
+    /// Resolves (or creates) a session for an inbound user message, performing the
+    /// lazy idle auto-return check **before** updating `last_activity`.
+    ///
+    /// Auto-returns to `home_conversation_id` when all of the following hold:
+    /// 1. `conversation_id != home_conversation_id`
+    /// 2. `idle_return_secs > 0` and `(now - prev_last_activity) > idle_return_secs * 1000`
+    /// 3. `!is_claimed(conversation_id)` (never preempts a specialist mid-turn)
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_session_for_inbound_message<F>(
+        &self,
+        owner_user_id: &str,
+        user_id: &str,
+        chat_id: &str,
+        agent_type: &str,
+        workspace: Option<&str>,
+        now: TimestampMs,
+        is_claimed: F,
+    ) -> Result<AssistantSessionRow, ChannelError>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let Some(existing) = self
+            .repo
+            .get_session_by_user_chat(owner_user_id, user_id, chat_id)
+            .await?
+        else {
+            return self
+                .get_or_create_session(owner_user_id, user_id, chat_id, agent_type, workspace)
+                .await;
+        };
+
+        let prev_last_activity = existing.last_activity;
+        let should_idle_return = match (
+            existing.conversation_id.as_deref(),
+            existing.home_conversation_id.as_deref(),
+            existing.idle_return_secs,
+        ) {
+            (Some(current_conv), Some(home_conv), Some(idle_secs)) if current_conv != home_conv && idle_secs > 0 => {
+                let threshold_ms = idle_secs.saturating_mul(1000);
+                let idle_ms = now.saturating_sub(prev_last_activity);
+                if idle_ms > threshold_ms {
+                    if is_claimed(current_conv) {
+                        debug!(
+                            session_id = %existing.id,
+                            conversation_id = %current_conv,
+                            idle_ms,
+                            threshold_ms,
+                            "skipping lazy idle auto-return: target conversation is currently claimed"
+                        );
+                        false
+                    } else {
+                        info!(
+                            session_id = %existing.id,
+                            from_conversation_id = %current_conv,
+                            home_conversation_id = %home_conv,
+                            idle_ms,
+                            threshold_ms,
+                            "lazy idle auto-return triggered before routing inbound message"
+                        );
+                        true
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+
+        if should_idle_return {
+            let outcome = self.return_to_home_at(owner_user_id, &existing.id, now).await?;
+            return Ok(outcome.session);
+        }
+
+        self.repo
+            .update_session_activity(owner_user_id, &existing.id, now)
+            .await?;
+        Ok(AssistantSessionRow {
+            last_activity: now,
+            ..existing
+        })
     }
 }
 
@@ -281,6 +590,19 @@ mod tests {
             Ok(sessions.iter().find(|s| s.id == id).cloned())
         }
 
+        async fn get_session_by_user_chat(
+            &self,
+            _owner_user_id: &str,
+            user_id: &str,
+            chat_id: &str,
+        ) -> Result<Option<AssistantSessionRow>, DbError> {
+            let sessions = self.sessions.lock().unwrap();
+            Ok(sessions
+                .iter()
+                .find(|s| s.user_id == user_id && s.chat_id.as_deref() == Some(chat_id))
+                .cloned())
+        }
+
         async fn get_or_create_session(
             &self,
             _owner_user_id: &str,
@@ -326,8 +648,38 @@ mod tests {
             let mut sessions = self.sessions.lock().unwrap();
             if let Some(s) = sessions.iter_mut().find(|s| s.id == id) {
                 s.conversation_id = Some(conversation_id.to_owned());
+                if s.home_conversation_id.is_none() {
+                    s.home_conversation_id = Some(conversation_id.to_owned());
+                }
                 s.last_activity = aionui_common::now_ms();
                 Ok(())
+            } else {
+                Err(DbError::NotFound(id.into()))
+            }
+        }
+
+        async fn update_session_handoff(
+            &self,
+            _owner_user_id: &str,
+            id: &str,
+            params: &UpdateSessionHandoffParams,
+        ) -> Result<AssistantSessionRow, DbError> {
+            let mut sessions = self.sessions.lock().unwrap();
+            if let Some(s) = sessions.iter_mut().find(|s| s.id == id) {
+                if params.backfill_home_from_current {
+                    s.home_conversation_id = params
+                        .home_conversation_id
+                        .clone()
+                        .or_else(|| s.home_conversation_id.clone())
+                        .or_else(|| s.conversation_id.clone());
+                } else {
+                    s.home_conversation_id = params.home_conversation_id.clone();
+                }
+                s.conversation_id = params.conversation_id.clone();
+                s.idle_return_secs = params.idle_return_secs;
+                s.handoff_updated_at = params.handoff_updated_at;
+                s.last_activity = params.last_activity;
+                Ok(s.clone())
             } else {
                 Err(DbError::NotFound(id.into()))
             }
@@ -609,5 +961,164 @@ mod tests {
         let (mgr, _repo) = make_manager();
         let err = mgr.update_agent_type(OWNER_ID, "nonexistent", "acp").await;
         assert!(err.is_err());
+    }
+
+    // ── handoff / return / lazy idle auto-return ─────────────────────
+
+    #[tokio::test]
+    async fn bind_conversation_sets_home_conversation_id_once() {
+        let (mgr, repo) = make_manager();
+        let session = mgr
+            .get_or_create_session(OWNER_ID, "u1", "c1", "acp", None)
+            .await
+            .unwrap();
+
+        mgr.bind_conversation(OWNER_ID, &session.id, "conv_home").await.unwrap();
+        let first = repo.get_sessions().into_iter().find(|s| s.id == session.id).unwrap();
+        assert_eq!(first.conversation_id.as_deref(), Some("conv_home"));
+        assert_eq!(first.home_conversation_id.as_deref(), Some("conv_home"));
+        assert!(!is_handed_off(&first));
+
+        mgr.bind_conversation(OWNER_ID, &session.id, "conv_other")
+            .await
+            .unwrap();
+        let second = repo.get_sessions().into_iter().find(|s| s.id == session.id).unwrap();
+        assert_eq!(second.conversation_id.as_deref(), Some("conv_other"));
+        assert_eq!(second.home_conversation_id.as_deref(), Some("conv_home"));
+        assert!(is_handed_off(&second));
+    }
+
+    #[tokio::test]
+    async fn handoff_and_return_lifecycle() {
+        let (mgr, _repo) = make_manager();
+        let session = mgr
+            .get_or_create_session(OWNER_ID, "u1", "c1", "acp", None)
+            .await
+            .unwrap();
+        mgr.bind_conversation(OWNER_ID, &session.id, "conv_home").await.unwrap();
+
+        let t1 = 1_700_000_000_000_i64;
+        let handed = mgr
+            .handoff_to_at(OWNER_ID, &session.id, "conv_spec", Some(300), t1)
+            .await
+            .unwrap();
+        assert_eq!(handed.conversation_id.as_deref(), Some("conv_spec"));
+        assert_eq!(handed.home_conversation_id.as_deref(), Some("conv_home"));
+        assert_eq!(handed.idle_return_secs, Some(300));
+        assert_eq!(handed.handoff_updated_at, Some(t1));
+        assert!(is_handed_off(&handed));
+
+        let t2 = t1 + 5_000;
+        let ret = mgr.return_to_home_at(OWNER_ID, &session.id, t2).await.unwrap();
+        assert!(ret.was_handed_off);
+        assert_eq!(ret.session.conversation_id.as_deref(), Some("conv_home"));
+        assert_eq!(ret.session.home_conversation_id.as_deref(), Some("conv_home"));
+        assert_eq!(ret.session.idle_return_secs, None);
+        assert_eq!(ret.session.handoff_updated_at, Some(t2));
+        assert!(!is_handed_off(&ret.session));
+
+        // Returning again when already at home is idempotent and reports was_handed_off = false.
+        let ret2 = mgr.return_to_home_at(OWNER_ID, &session.id, t2 + 1000).await.unwrap();
+        assert!(!ret2.was_handed_off);
+        assert_eq!(ret2.session.conversation_id.as_deref(), Some("conv_home"));
+    }
+
+    #[tokio::test]
+    async fn lazy_idle_auto_return_triggers_only_when_expired_and_unclaimed() {
+        let (mgr, _repo) = make_manager();
+        let session = mgr
+            .get_or_create_session(OWNER_ID, "u1", "c1", "acp", None)
+            .await
+            .unwrap();
+        mgr.bind_conversation(OWNER_ID, &session.id, "conv_home").await.unwrap();
+
+        let t0 = 1_700_000_000_000_i64;
+        mgr.handoff_to_at(OWNER_ID, &session.id, "conv_spec", Some(60), t0)
+            .await
+            .unwrap();
+
+        // Exact boundary (60_000ms == 60 * 1000) does NOT auto-return (strict `>`).
+        let at_boundary = mgr
+            .resolve_session_for_inbound_message(OWNER_ID, "u1", "c1", "acp", None, t0 + 60_000, |_| false)
+            .await
+            .unwrap();
+        assert_eq!(at_boundary.conversation_id.as_deref(), Some("conv_spec"));
+        assert_eq!(at_boundary.last_activity, t0 + 60_000);
+
+        // Past idle timeout (60_001ms after last_activity) BUT target is claimed -> does NOT preempt!
+        let while_claimed = mgr
+            .resolve_session_for_inbound_message(OWNER_ID, "u1", "c1", "acp", None, t0 + 60_000 + 60_001, |cid| {
+                cid == "conv_spec"
+            })
+            .await
+            .unwrap();
+        assert_eq!(while_claimed.conversation_id.as_deref(), Some("conv_spec"));
+        assert_eq!(while_claimed.last_activity, t0 + 120_001);
+
+        // Past idle timeout and unclaimed -> auto-returns to home!
+        let auto_returned = mgr
+            .resolve_session_for_inbound_message(OWNER_ID, "u1", "c1", "acp", None, t0 + 120_001 + 60_001, |_| false)
+            .await
+            .unwrap();
+        assert_eq!(auto_returned.conversation_id.as_deref(), Some("conv_home"));
+        assert_eq!(auto_returned.home_conversation_id.as_deref(), Some("conv_home"));
+        assert_eq!(auto_returned.idle_return_secs, None);
+        assert_eq!(auto_returned.handoff_updated_at, Some(t0 + 180_002));
+        assert!(!is_handed_off(&auto_returned));
+    }
+
+    #[tokio::test]
+    async fn lazy_idle_auto_return_disabled_when_idle_return_secs_is_none() {
+        let (mgr, _repo) = make_manager();
+        let session = mgr
+            .get_or_create_session(OWNER_ID, "u1", "c1", "acp", None)
+            .await
+            .unwrap();
+        mgr.bind_conversation(OWNER_ID, &session.id, "conv_home").await.unwrap();
+
+        let t0 = 1_700_000_000_000_i64;
+        mgr.handoff_to_at(OWNER_ID, &session.id, "conv_spec", None, t0)
+            .await
+            .unwrap();
+
+        let later = mgr
+            .resolve_session_for_inbound_message(OWNER_ID, "u1", "c1", "acp", None, t0 + 86_400_000, |_| false)
+            .await
+            .unwrap();
+        assert_eq!(later.conversation_id.as_deref(), Some("conv_spec"));
+    }
+
+    #[tokio::test]
+    async fn legacy_session_without_home_conversation_id_handled_gracefully() {
+        let (mgr, repo) = make_manager();
+        let t0 = 1_700_000_000_000_i64;
+        repo.sessions.lock().unwrap().push(AssistantSessionRow {
+            id: "legacy-1".into(),
+            user_id: "u1".into(),
+            agent_type: "acp".into(),
+            conversation_id: Some("conv_legacy".into()),
+            workspace: None,
+            chat_id: Some("c1".into()),
+            created_at: t0,
+            last_activity: t0,
+            home_conversation_id: None,
+            idle_return_secs: None,
+            handoff_updated_at: None,
+        });
+
+        // Normal inbound message works cleanly without disturbing legacy binding.
+        let resolved = mgr
+            .resolve_session_for_inbound_message(OWNER_ID, "u1", "c1", "acp", None, t0 + 10_000, |_| false)
+            .await
+            .unwrap();
+        assert_eq!(resolved.conversation_id.as_deref(), Some("conv_legacy"));
+
+        // Handing off a legacy session backfills home_conversation_id from the prior conversation_id.
+        let handed = mgr
+            .handoff_to_at(OWNER_ID, "legacy-1", "conv_spec", Some(120), t0 + 20_000)
+            .await
+            .unwrap();
+        assert_eq!(handed.home_conversation_id.as_deref(), Some("conv_legacy"));
+        assert_eq!(handed.conversation_id.as_deref(), Some("conv_spec"));
     }
 }

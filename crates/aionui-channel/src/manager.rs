@@ -786,7 +786,7 @@ mod tests {
     };
     use aionui_common::TimestampMs;
     use aionui_db::models::{AssistantSessionRow, AssistantUserRow, ChannelPluginRow, PairingCodeRow};
-    use aionui_db::{DbError, IChannelRepository, UpdatePluginStatusParams};
+    use aionui_db::{DbError, IChannelRepository, UpdatePluginStatusParams, UpdateSessionHandoffParams};
     use std::collections::HashMap;
     use std::sync::Mutex;
 
@@ -924,6 +924,14 @@ mod tests {
         async fn get_session(&self, _owner_user_id: &str, _id: &str) -> Result<Option<AssistantSessionRow>, DbError> {
             Ok(None)
         }
+        async fn get_session_by_user_chat(
+            &self,
+            _owner_user_id: &str,
+            _uid: &str,
+            _cid: &str,
+        ) -> Result<Option<AssistantSessionRow>, DbError> {
+            Ok(None)
+        }
         async fn get_or_create_session(
             &self,
             _owner_user_id: &str,
@@ -948,6 +956,14 @@ mod tests {
             _cid: &str,
         ) -> Result<(), DbError> {
             Ok(())
+        }
+        async fn update_session_handoff(
+            &self,
+            _owner_user_id: &str,
+            id: &str,
+            _params: &UpdateSessionHandoffParams,
+        ) -> Result<AssistantSessionRow, DbError> {
+            Err(DbError::NotFound(id.into()))
         }
         async fn update_session_agent_type(&self, _owner_user_id: &str, _id: &str, _at: &str) -> Result<(), DbError> {
             Ok(())

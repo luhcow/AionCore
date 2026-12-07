@@ -441,6 +441,9 @@ async fn put_channel_assistant_setting_clears_active_sessions() {
         chat_id: Some("chat-channel-assistant".to_owned()),
         created_at: now,
         last_activity: now,
+        home_conversation_id: None,
+        idle_return_secs: None,
+        handoff_updated_at: None,
     };
     repo.get_or_create_session(
         OWNER_ID,
@@ -499,6 +502,9 @@ async fn put_channel_default_model_setting_clears_active_sessions() {
         chat_id: Some("chat-channel-model".to_owned()),
         created_at: now,
         last_activity: now,
+        home_conversation_id: None,
+        idle_return_secs: None,
+        handoff_updated_at: None,
     };
     repo.get_or_create_session(OWNER_ID, "user-channel-model", "chat-channel-model", &new_session)
         .await

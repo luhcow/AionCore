@@ -131,6 +131,9 @@ async fn http_revoke_runs_the_real_cleanup_hook_end_to_end() {
                 chat_id: Some("chat-revoke".into()),
                 created_at: now,
                 last_activity: now,
+                home_conversation_id: None,
+                idle_return_secs: None,
+                handoff_updated_at: None,
             },
         )
         .await
