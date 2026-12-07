@@ -131,7 +131,9 @@ impl ActionExecutor {
 
         // 3. Hard escape hatch (`/home`, `/return`) — always returns immediately
         //    to `home_conversation_id` even if a specialist bot is mid-turn/stuck.
-        if is_home_escape_command(&msg.content.text) {
+        //    Skip when media attachments are present so image/file captions are not dropped.
+        let has_attachments = msg.content.attachments.as_ref().is_some_and(|a| !a.is_empty());
+        if !has_attachments && is_home_escape_command(&msg.content.text) {
             let response = self
                 .handle_home_escape(owner_user_id, &internal_user_id, chat_id, now)
                 .await?;
@@ -1591,5 +1593,44 @@ mod tests {
         let msg = make_text_message("wx_1", "chat_1", "/home/clover/report.md", PluginType::Weixin);
         let result = executor.handle_incoming_message(&msg).await.unwrap();
         assert!(matches!(result, MessageResult::Dispatched { .. }));
+    }
+
+    #[tokio::test]
+    async fn media_caption_slash_home_is_not_intercepted_as_escape() {
+        let (executor, repo) = setup();
+        repo.add_authorized_user("tg_1", "telegram");
+
+        let t0 = 1_700_000_000_000_i64;
+        repo.sessions.lock().unwrap().push(AssistantSessionRow {
+            id: "sess_tg".into(),
+            user_id: "user_tg_1".into(),
+            agent_type: "acp".into(),
+            conversation_id: Some("conv_spec".into()),
+            workspace: None,
+            chat_id: Some("chat_tg".into()),
+            created_at: t0,
+            last_activity: t0,
+            home_conversation_id: Some("conv_home".into()),
+            idle_return_secs: Some(600),
+            handoff_updated_at: Some(t0),
+        });
+
+        let mut msg = make_text_message("tg_1", "chat_tg", "/home", PluginType::Telegram);
+        msg.content.content_type = MessageContentType::Photo;
+        msg.content.attachments = Some(vec![crate::types::UnifiedAttachment {
+            file_id: Some("/tmp/screenshot.png".into()),
+            file_name: Some("screenshot.png".into()),
+            mime_type: Some("image/png".into()),
+            file_size: Some(1234),
+            url: None,
+        }]);
+
+        let result = executor.handle_incoming_message_at(&msg, t0 + 1_000).await.unwrap();
+        match result {
+            MessageResult::Dispatched { conversation_id, .. } => {
+                assert_eq!(conversation_id.as_deref(), Some("conv_spec"));
+            }
+            other => panic!("expected Dispatched for media caption /home, got {other:?}"),
+        }
     }
 }

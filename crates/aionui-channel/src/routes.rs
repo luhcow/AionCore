@@ -867,6 +867,7 @@ async fn resolve_target_owner_user_id(
 async fn send_channel_message_inner(
     state: &ChannelRouterState,
     caller_user_id: &str,
+    caller_conversation_id: Option<&str>,
     req: ChannelSendRequest,
 ) -> Result<ChannelSendResponse, ApiError> {
     let platform = PluginType::from_str_opt(req.platform.trim())
@@ -944,6 +945,28 @@ async fn send_channel_message_inner(
         .send_message(&target_owner_user_id, &platform_str, &chat_id, outgoing)
         .await?;
 
+    // Best-effort refresh `last_activity` when the currently bound conversation
+    // sends an outbound reply to its own user's chat, so long-running specialist
+    // tasks do not immediately trip lazy idle auto-return on the user's next reply.
+    if let Some(caller_cid) = caller_conversation_id
+        && target_owner_user_id == caller_user_id
+        && let Ok(resolved) = resolve_target_session(
+            state,
+            &target_owner_user_id,
+            Some(caller_cid),
+            Some(&platform_str),
+            Some(&chat_id),
+            true,
+        )
+        .await
+        && resolved.session.conversation_id.as_deref() == Some(caller_cid)
+    {
+        let _ = state
+            .session_manager
+            .touch_activity_if_bound(&target_owner_user_id, &resolved.session.id, caller_cid)
+            .await;
+    }
+
     Ok(ChannelSendResponse {
         success: true,
         platform: platform_str,
@@ -960,7 +983,7 @@ async fn send_channel_message(
     body: Result<Json<ChannelSendRequest>, JsonRejection>,
 ) -> Result<Json<ApiResponse<ChannelSendResponse>>, ApiError> {
     let Json(req) = body.map_err(ApiError::from)?;
-    let resp = send_channel_message_inner(&state, &user.id, req).await?;
+    let resp = send_channel_message_inner(&state, &user.id, None, req).await?;
     Ok(Json(ApiResponse::ok(resp)))
 }
 
@@ -971,9 +994,9 @@ async fn send_channel_message_runtime(
     headers: HeaderMap,
     body: Result<Json<ChannelSendRequest>, JsonRejection>,
 ) -> Result<Json<ApiResponse<ChannelSendResponse>>, ApiError> {
-    let (caller_user_id, _caller_conversation_id) = authenticate_runtime_caller(&state, &headers)?;
+    let (caller_user_id, caller_conversation_id) = authenticate_runtime_caller(&state, &headers)?;
     let Json(req) = body.map_err(ApiError::from)?;
-    let resp = send_channel_message_inner(&state, &caller_user_id, req).await?;
+    let resp = send_channel_message_inner(&state, &caller_user_id, Some(&caller_conversation_id), req).await?;
     Ok(Json(ApiResponse::ok(resp)))
 }
 
@@ -2989,5 +3012,120 @@ mod tests {
         // Telegram active handoff MUST remain untouched.
         let tg = state.repo.get_session(&owner.id, "sess_tg").await.unwrap().unwrap();
         assert_eq!(tg.conversation_id.as_deref(), Some("conv_ops_active"));
+    }
+
+    #[tokio::test]
+    async fn runtime_channel_send_refreshes_last_activity_only_for_bound_conversation() {
+        let (state, pool, _sent, _tmp) = build_test_router_state_with_pool().await;
+        let owner = state.user_repo.create_user("owner_act", "hash_act").await.unwrap();
+        seed_test_conversation(&pool, &owner.id, "conv_home").await;
+        seed_test_conversation(&pool, &owner.id, "conv_spec").await;
+        seed_test_conversation(&pool, &owner.id, "conv_cron").await;
+
+        state
+            .manager
+            .enable_plugin(
+                &owner.id,
+                "weixin",
+                &serde_json::json!({ "credentials": { "botToken": "t", "accountId": "a" } }),
+                state.plugin_factory.as_ref(),
+            )
+            .await
+            .unwrap();
+
+        state
+            .repo
+            .create_user(
+                &owner.id,
+                &aionui_db::models::AssistantUserRow {
+                    id: "au_wx".into(),
+                    owner_user_id: owner.id.clone(),
+                    platform_user_id: "wx_act".into(),
+                    platform_type: "weixin".into(),
+                    display_name: None,
+                    authorized_at: 100,
+                    last_active: None,
+                    session_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .repo
+            .get_or_create_session(
+                &owner.id,
+                "au_wx",
+                "chat_act@im.wechat",
+                &aionui_db::models::AssistantSessionRow {
+                    id: "sess_act".into(),
+                    user_id: "au_wx".into(),
+                    agent_type: "acp".into(),
+                    conversation_id: Some("conv_spec".into()),
+                    workspace: None,
+                    chat_id: Some("chat_act@im.wechat".into()),
+                    created_at: 100,
+                    last_activity: 100,
+                    home_conversation_id: Some("conv_home".into()),
+                    idle_return_secs: Some(300),
+                    handoff_updated_at: Some(100),
+                },
+            )
+            .await
+            .unwrap();
+
+        let cron_token = state
+            .runtime_token_service
+            .issue(
+                &owner.id,
+                "conv_cron",
+                TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
+                [RuntimeTokenScope::ConversationHelper],
+            )
+            .token;
+        let spec_token = state
+            .runtime_token_service
+            .issue(
+                &owner.id,
+                "conv_spec",
+                TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
+                [RuntimeTokenScope::ConversationHelper],
+            )
+            .token;
+
+        // 1. Unrelated background/cron conversation sends a WeChat notification -> MUST NOT refresh sess_act.last_activity.
+        let r1 = call_runtime_channel_send(
+            state.clone(),
+            Some(&owner.id),
+            Some("conv_cron"),
+            Some(&cron_token),
+            serde_json::json!({
+                "platform": "weixin",
+                "to": "current",
+                "chat_id": "chat_act@im.wechat",
+                "text": "morning digest"
+            }),
+        )
+        .await;
+        assert_eq!(r1.status(), StatusCode::OK);
+        let s1 = state.repo.get_session(&owner.id, "sess_act").await.unwrap().unwrap();
+        assert_eq!(s1.last_activity, 100);
+
+        // 2. Bound specialist conv_spec sends its reply -> MUST refresh sess_act.last_activity.
+        let r2 = call_runtime_channel_send(
+            state.clone(),
+            Some(&owner.id),
+            Some("conv_spec"),
+            Some(&spec_token),
+            serde_json::json!({
+                "platform": "weixin",
+                "to": "current",
+                "chat_id": "chat_act@im.wechat",
+                "text": "specialist done"
+            }),
+        )
+        .await;
+        assert_eq!(r2.status(), StatusCode::OK);
+        let s2 = state.repo.get_session(&owner.id, "sess_act").await.unwrap().unwrap();
+        assert!(s2.last_activity > 100);
     }
 }

@@ -17,13 +17,16 @@ pub struct ReturnToHomeResult {
 }
 
 /// Returns `true` when the session is currently routed to a conversation
-/// different from its recorded `home_conversation_id`.
+/// different from its recorded `home_conversation_id`, or when a previously
+/// handed-off home conversation was deleted (`ON DELETE SET NULL`) leaving the
+/// session bound to a specialist conversation.
 pub fn is_handed_off(session: &AssistantSessionRow) -> bool {
     match (
         session.conversation_id.as_deref(),
         session.home_conversation_id.as_deref(),
     ) {
         (Some(current), Some(home)) => current != home,
+        (Some(_), None) => session.handoff_updated_at.is_some(),
         _ => false,
     }
 }
@@ -451,12 +454,8 @@ impl SessionManager {
         };
 
         let prev_last_activity = existing.last_activity;
-        let should_idle_return = match (
-            existing.conversation_id.as_deref(),
-            existing.home_conversation_id.as_deref(),
-            existing.idle_return_secs,
-        ) {
-            (Some(current_conv), Some(home_conv), Some(idle_secs)) if current_conv != home_conv && idle_secs > 0 => {
+        let should_idle_return = match (existing.conversation_id.as_deref(), existing.idle_return_secs) {
+            (Some(current_conv), Some(idle_secs)) if is_handed_off(&existing) && idle_secs > 0 => {
                 let threshold_ms = idle_secs.saturating_mul(1000);
                 let idle_ms = now.saturating_sub(prev_last_activity);
                 if idle_ms > threshold_ms {
@@ -473,7 +472,7 @@ impl SessionManager {
                         info!(
                             session_id = %existing.id,
                             from_conversation_id = %current_conv,
-                            home_conversation_id = %home_conv,
+                            home_conversation_id = ?existing.home_conversation_id,
                             idle_ms,
                             threshold_ms,
                             "lazy idle auto-return triggered before routing inbound message"
@@ -499,6 +498,42 @@ impl SessionManager {
             last_activity: now,
             ..existing
         })
+    }
+
+    /// Best-effort updates `last_activity` if the session is still bound to
+    /// `expected_conversation_id`.
+    ///
+    /// Used after an outbound specialist turn finishes (via stream relay or
+    /// `channel send`) so that an immediate user follow-up after a long-running
+    /// specialist task does not spuriously trip lazy idle auto-return.
+    pub async fn touch_activity_if_bound(
+        &self,
+        owner_user_id: &str,
+        session_id: &str,
+        expected_conversation_id: &str,
+    ) -> Result<bool, ChannelError> {
+        self.touch_activity_if_bound_at(owner_user_id, session_id, expected_conversation_id, now_ms())
+            .await
+    }
+
+    /// Deterministic timestamp variant of [`Self::touch_activity_if_bound`].
+    pub async fn touch_activity_if_bound_at(
+        &self,
+        owner_user_id: &str,
+        session_id: &str,
+        expected_conversation_id: &str,
+        now: TimestampMs,
+    ) -> Result<bool, ChannelError> {
+        let Some(existing) = self.repo.get_session(owner_user_id, session_id).await? else {
+            return Ok(false);
+        };
+        if existing.conversation_id.as_deref() != Some(expected_conversation_id) {
+            return Ok(false);
+        }
+        self.repo
+            .update_session_activity(owner_user_id, session_id, now)
+            .await?;
+        Ok(true)
     }
 }
 
@@ -1120,5 +1155,77 @@ mod tests {
             .unwrap();
         assert_eq!(handed.home_conversation_id.as_deref(), Some("conv_legacy"));
         assert_eq!(handed.conversation_id.as_deref(), Some("conv_spec"));
+    }
+
+    #[tokio::test]
+    async fn deleted_home_session_reports_handed_off_and_supports_lazy_idle_return() {
+        let (mgr, repo) = make_manager();
+        let t0 = 1_700_000_000_000_i64;
+        // Simulate home_conversation_id cleared by ON DELETE SET NULL after handoff.
+        repo.sessions.lock().unwrap().push(AssistantSessionRow {
+            id: "deleted-home-1".into(),
+            user_id: "u1".into(),
+            agent_type: "acp".into(),
+            conversation_id: Some("conv_spec".into()),
+            workspace: None,
+            chat_id: Some("c1".into()),
+            created_at: t0,
+            last_activity: t0,
+            home_conversation_id: None,
+            idle_return_secs: Some(60),
+            handoff_updated_at: Some(t0),
+        });
+
+        let row = repo.sessions.lock().unwrap()[0].clone();
+        assert!(is_handed_off(&row));
+
+        // After idle timeout with no active turn claim, lazy auto-return clears conversation_id
+        // so the next inbound message creates a fresh home conversation.
+        let resolved = mgr
+            .resolve_session_for_inbound_message(OWNER_ID, "u1", "c1", "acp", None, t0 + 60_001, |_| false)
+            .await
+            .unwrap();
+        assert_eq!(resolved.conversation_id, None);
+        assert_eq!(resolved.home_conversation_id, None);
+        assert_eq!(resolved.idle_return_secs, None);
+        assert!(!is_handed_off(&resolved));
+    }
+
+    #[tokio::test]
+    async fn touch_activity_if_bound_prevents_spurious_idle_return_after_long_specialist_turn() {
+        let (mgr, _repo) = make_manager();
+        let session = mgr
+            .get_or_create_session(OWNER_ID, "u1", "c1", "acp", None)
+            .await
+            .unwrap();
+        mgr.bind_conversation(OWNER_ID, &session.id, "conv_home").await.unwrap();
+
+        let t0 = 1_700_000_000_000_i64;
+        mgr.handoff_to_at(OWNER_ID, &session.id, "conv_spec", Some(300), t0)
+            .await
+            .unwrap();
+
+        // Specialist works for 6 minutes (> 300s idle_return_secs) and finishes replying at t0 + 360s.
+        let touched = mgr
+            .touch_activity_if_bound_at(OWNER_ID, &session.id, "conv_spec", t0 + 360_000)
+            .await
+            .unwrap();
+        assert!(touched);
+
+        // User follows up 10 seconds later -> must STAY on conv_spec!
+        let follow_up = mgr
+            .resolve_session_for_inbound_message(OWNER_ID, "u1", "c1", "acp", None, t0 + 370_000, |_| false)
+            .await
+            .unwrap();
+        assert_eq!(follow_up.conversation_id.as_deref(), Some("conv_spec"));
+
+        // Touching for an unrelated/stale conversation must be a no-op.
+        let ignored = mgr
+            .touch_activity_if_bound_at(OWNER_ID, &session.id, "conv_stale", t0 + 999_000)
+            .await
+            .unwrap();
+        assert!(!ignored);
+        let stored = mgr.get_session_by_id(OWNER_ID, &session.id).await.unwrap().unwrap();
+        assert_eq!(stored.last_activity, t0 + 370_000);
     }
 }
