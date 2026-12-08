@@ -313,9 +313,24 @@ async fn handle_dispatched(
             throttle_ms: throttle_ms_for_platform(platform),
         };
         let relay = ChannelStreamRelay::new(relay_config, Arc::clone(sender));
+        let relay_session_mgr = Arc::clone(session_mgr);
+        let relay_owner = owner_user_id.to_owned();
+        let relay_session_id = session_id.to_owned();
+        let relay_conv_id = send_result.conversation_id.clone();
         tokio::spawn(async move {
             let _guard = guard;
             relay.run(rx).await;
+            if let Err(e) = relay_session_mgr
+                .touch_activity_if_bound(&relay_owner, &relay_session_id, &relay_conv_id)
+                .await
+            {
+                debug!(
+                    session_id = %relay_session_id,
+                    conversation_id = %relay_conv_id,
+                    error = %e,
+                    "failed to refresh session activity after relay completion"
+                );
+            }
         });
     } else {
         warn!(

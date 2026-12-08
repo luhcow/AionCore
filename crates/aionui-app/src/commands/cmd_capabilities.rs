@@ -141,7 +141,7 @@ fn data() -> Value {
             {
                 "name": "channel",
                 "mode": "outbound-channel-messaging",
-                "description": "Send outbound text messages, images, or files through an enabled IM channel (e.g. WeChat) for the current user or another user under high-trust collab.",
+                "description": "Send outbound messages/media and manage dynamic channel handoff routing (handoff, return, status) through an enabled IM channel (e.g. WeChat, Telegram).",
                 "contract": "agent-facing-channel-cli",
                 "contract_command": "channel capabilities",
                 "invocation": "aioncore channel capabilities",

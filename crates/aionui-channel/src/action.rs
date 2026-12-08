@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use aionui_common::{TimestampMs, now_ms};
+use aionui_conversation::runtime_state::ConversationRuntimeStateService;
 use tracing::{debug, info, warn};
 
 use crate::channel_settings::ChannelSettingsService;
@@ -42,6 +44,7 @@ pub struct ActionExecutor {
     session_mgr: Arc<SessionManager>,
     settings: Arc<ChannelSettingsService>,
     owner_user_id: Option<String>,
+    runtime_state: Option<Arc<ConversationRuntimeStateService>>,
 }
 
 impl ActionExecutor {
@@ -56,11 +59,26 @@ impl ActionExecutor {
             session_mgr,
             settings,
             owner_user_id,
+            runtime_state: None,
         }
+    }
+
+    /// Attaches the conversation runtime state used to check whether a handed-off
+    /// conversation is currently executing a turn (`is_claimed`) before triggering
+    /// lazy idle auto-return.
+    pub fn with_runtime_state(mut self, runtime_state: Arc<ConversationRuntimeStateService>) -> Self {
+        self.runtime_state = Some(runtime_state);
+        self
     }
 
     pub fn owner_user_id(&self) -> Option<&str> {
         self.owner_user_id.as_deref()
+    }
+
+    fn is_conversation_claimed(&self, conversation_id: &str) -> bool {
+        self.runtime_state
+            .as_ref()
+            .is_some_and(|rt| rt.is_claimed(conversation_id))
     }
 
     /// Main entry point: handle an incoming message from any platform.
@@ -68,8 +86,18 @@ impl ActionExecutor {
     /// Flow:
     /// 1. Authorization check → if unauthorized, trigger pairing
     /// 2. Button callback → route to action handler
-    /// 3. Text message → get/create session → return Dispatched for AI
+    /// 3. Hard escape commands (`/home`, `/return`) → immediately return to home conversation
+    /// 4. Text message → lazy idle-return check + session resolution → return Dispatched for AI
     pub async fn handle_incoming_message(&self, msg: &UnifiedIncomingMessage) -> Result<MessageResult, ChannelError> {
+        self.handle_incoming_message_at(msg, now_ms()).await
+    }
+
+    /// Deterministic timestamp variant of [`Self::handle_incoming_message`].
+    pub async fn handle_incoming_message_at(
+        &self,
+        msg: &UnifiedIncomingMessage,
+        now: TimestampMs,
+    ) -> Result<MessageResult, ChannelError> {
         let platform_type = msg.platform.to_string();
         let user_id = &msg.user.id;
         let chat_id = &msg.chat_id;
@@ -101,16 +129,29 @@ impl ActionExecutor {
             return Ok(MessageResult::Action(response));
         }
 
-        // 3. Text message → session resolution → AI dispatch
+        // 3. Hard escape hatch (`/home`, `/return`) — always returns immediately
+        //    to `home_conversation_id` even if a specialist bot is mid-turn/stuck.
+        //    Skip when media attachments are present so image/file captions are not dropped.
+        let has_attachments = msg.content.attachments.as_ref().is_some_and(|a| !a.is_empty());
+        if !has_attachments && is_home_escape_command(&msg.content.text) {
+            let response = self
+                .handle_home_escape(owner_user_id, &internal_user_id, chat_id, now)
+                .await?;
+            return Ok(MessageResult::Action(response));
+        }
+
+        // 4. Text message → lazy idle-return check (before touching last_activity) → AI dispatch
         let agent_config = self.settings.get_agent_config(owner_user_id, msg.platform).await?;
         let session = self
             .session_mgr
-            .get_or_create_session(
+            .resolve_session_for_inbound_message(
                 owner_user_id,
                 &internal_user_id,
                 chat_id,
                 &agent_config.agent_type,
                 None,
+                now,
+                |cid| self.is_conversation_claimed(cid),
             )
             .await?;
 
@@ -127,6 +168,35 @@ impl ActionExecutor {
             session_id: session.id,
             conversation_id: session.conversation_id,
         })
+    }
+
+    /// Hard escape hatch for `/home` and `/return` slash commands.
+    async fn handle_home_escape(
+        &self,
+        owner_user_id: &str,
+        internal_user_id: &str,
+        chat_id: &str,
+        now: TimestampMs,
+    ) -> Result<ActionResponse, ChannelError> {
+        let Some(session) = self
+            .session_mgr
+            .get_session_by_user_chat(owner_user_id, internal_user_id, chat_id)
+            .await?
+        else {
+            return Ok(build_plain_action_response("You are already in the home conversation."));
+        };
+
+        let outcome = self
+            .session_mgr
+            .return_to_home_at(owner_user_id, &session.id, now)
+            .await?;
+
+        let text = if outcome.was_handed_off {
+            "Returned to home conversation. Your next message will go to your default assistant."
+        } else {
+            "Already connected to the home conversation."
+        };
+        Ok(build_plain_action_response(text))
     }
 
     /// Handles an unauthorized user: generate pairing code and return
@@ -524,8 +594,12 @@ fn build_help_response() -> ActionResponse {
 }
 
 fn build_unknown_action_response(action: &str) -> ActionResponse {
+    build_plain_action_response(&format!("Unknown action: {action}"))
+}
+
+fn build_plain_action_response(text: &str) -> ActionResponse {
     ActionResponse {
-        text: Some(format!("Unknown action: {action}")),
+        text: Some(text.to_owned()),
         parse_mode: None,
         buttons: None,
         keyboard: None,
@@ -533,6 +607,23 @@ fn build_unknown_action_response(action: &str) -> ActionResponse {
         toast: None,
         edit_message_id: None,
     }
+}
+
+/// Returns `true` when `text` is a standalone `/home` or `/return` escape command
+/// (case-insensitive, optionally followed by a Telegram-style `@bot_username` suffix).
+///
+/// Rejects file paths like `/home/user/file.txt` and messages with extra arguments.
+fn is_home_escape_command(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    let command = match trimmed.split_once('@') {
+        Some((cmd, bot)) if !bot.is_empty() && !bot.contains('/') => cmd,
+        Some(_) => return false,
+        None => trimmed,
+    };
+    command.eq_ignore_ascii_case("/home") || command.eq_ignore_ascii_case("/return")
 }
 
 #[cfg(test)]
@@ -544,7 +635,9 @@ mod tests {
     use aionui_db::models::{
         AssistantSessionRow, AssistantUserRow, ChannelPluginRow, ClientPreference, PairingCodeRow,
     };
-    use aionui_db::{DbError, IChannelRepository, IClientPreferenceRepository, UpdatePluginStatusParams};
+    use aionui_db::{
+        DbError, IChannelRepository, IClientPreferenceRepository, UpdatePluginStatusParams, UpdateSessionHandoffParams,
+    };
     use aionui_realtime::EventBroadcaster;
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -651,6 +744,18 @@ mod tests {
             let sessions = self.sessions.lock().unwrap();
             Ok(sessions.iter().find(|s| s.id == id).cloned())
         }
+        async fn get_session_by_user_chat(
+            &self,
+            _owner_user_id: &str,
+            user_id: &str,
+            chat_id: &str,
+        ) -> Result<Option<AssistantSessionRow>, DbError> {
+            let sessions = self.sessions.lock().unwrap();
+            Ok(sessions
+                .iter()
+                .find(|s| s.user_id == user_id && s.chat_id.as_deref() == Some(chat_id))
+                .cloned())
+        }
         async fn get_or_create_session(
             &self,
             _owner_user_id: &str,
@@ -672,10 +777,16 @@ mod tests {
         async fn update_session_activity(
             &self,
             _owner_user_id: &str,
-            _id: &str,
-            _last_activity: TimestampMs,
+            id: &str,
+            last_activity: TimestampMs,
         ) -> Result<(), DbError> {
-            Ok(())
+            let mut sessions = self.sessions.lock().unwrap();
+            if let Some(s) = sessions.iter_mut().find(|s| s.id == id) {
+                s.last_activity = last_activity;
+                Ok(())
+            } else {
+                Err(DbError::NotFound(id.into()))
+            }
         }
         async fn update_session_conversation(
             &self,
@@ -686,7 +797,36 @@ mod tests {
             let mut sessions = self.sessions.lock().unwrap();
             if let Some(s) = sessions.iter_mut().find(|s| s.id == id) {
                 s.conversation_id = Some(conversation_id.to_owned());
+                if s.home_conversation_id.is_none() {
+                    s.home_conversation_id = Some(conversation_id.to_owned());
+                }
                 Ok(())
+            } else {
+                Err(DbError::NotFound(id.into()))
+            }
+        }
+        async fn update_session_handoff(
+            &self,
+            _owner_user_id: &str,
+            id: &str,
+            params: &UpdateSessionHandoffParams,
+        ) -> Result<AssistantSessionRow, DbError> {
+            let mut sessions = self.sessions.lock().unwrap();
+            if let Some(s) = sessions.iter_mut().find(|s| s.id == id) {
+                if params.backfill_home_from_current {
+                    s.home_conversation_id = params
+                        .home_conversation_id
+                        .clone()
+                        .or_else(|| s.home_conversation_id.clone())
+                        .or_else(|| s.conversation_id.clone());
+                } else {
+                    s.home_conversation_id = params.home_conversation_id.clone();
+                }
+                s.conversation_id = params.conversation_id.clone();
+                s.idle_return_secs = params.idle_return_secs;
+                s.handoff_updated_at = params.handoff_updated_at;
+                s.last_activity = params.last_activity;
+                Ok(s.clone())
             } else {
                 Err(DbError::NotFound(id.into()))
             }
@@ -1285,5 +1425,212 @@ mod tests {
         let resp = build_unknown_action_response("foo.bar");
         let text = resp.text.unwrap();
         assert!(text.contains("foo.bar"));
+    }
+
+    // ── /home & /return escape hatch + lazy idle auto-return tests ────
+
+    #[test]
+    fn escape_command_parser_matches_exact_commands_only() {
+        assert!(is_home_escape_command("/home"));
+        assert!(is_home_escape_command("  /home  "));
+        assert!(is_home_escape_command("/HOME"));
+        assert!(is_home_escape_command("/return"));
+        assert!(is_home_escape_command("/Return"));
+        assert!(is_home_escape_command("/home@my_bot"));
+        assert!(is_home_escape_command("/return@my_bot"));
+
+        assert!(!is_home_escape_command("/home/user/file.txt"));
+        assert!(!is_home_escape_command("/home now"));
+        assert!(!is_home_escape_command("/return please"));
+        assert!(!is_home_escape_command("/home@"));
+        assert!(!is_home_escape_command("go /home"));
+        assert!(!is_home_escape_command(""));
+    }
+
+    #[tokio::test]
+    async fn slash_home_and_return_immediately_restore_home_even_when_claimed() {
+        let runtime_state = Arc::new(ConversationRuntimeStateService::default());
+        let (executor, repo) = setup();
+        let executor = executor.with_runtime_state(Arc::clone(&runtime_state));
+        repo.add_authorized_user("wx_1", "weixin");
+
+        let t0 = 1_700_000_000_000_i64;
+        repo.sessions.lock().unwrap().push(AssistantSessionRow {
+            id: "sess_1".into(),
+            user_id: "user_wx_1".into(),
+            agent_type: "acp".into(),
+            conversation_id: Some("conv_spec".into()),
+            workspace: None,
+            chat_id: Some("chat_1".into()),
+            created_at: t0,
+            last_activity: t0,
+            home_conversation_id: Some("conv_home".into()),
+            idle_return_secs: Some(600),
+            handoff_updated_at: Some(t0),
+        });
+
+        // Hold an active turn claim on the specialist conversation (simulating stuck/running bot).
+        let _claim = runtime_state.try_claim_turn("conv_spec", "turn_1").unwrap();
+        assert!(runtime_state.is_claimed("conv_spec"));
+
+        // `/home` must still immediately restore home_conversation_id.
+        let msg = make_text_message("wx_1", "chat_1", "/home", PluginType::Weixin);
+        let result = executor.handle_incoming_message_at(&msg, t0 + 5_000).await.unwrap();
+        match result {
+            MessageResult::Action(resp) => {
+                let text = resp.text.unwrap();
+                assert!(text.contains("Returned to home conversation"), "got: {text}");
+            }
+            other => panic!("expected Action response for /home, got {other:?}"),
+        }
+
+        let updated = repo.sessions.lock().unwrap()[0].clone();
+        assert_eq!(updated.conversation_id.as_deref(), Some("conv_home"));
+        assert_eq!(updated.home_conversation_id.as_deref(), Some("conv_home"));
+        assert_eq!(updated.idle_return_secs, None);
+
+        // Sending `/return` when already at home gives a clear already-home confirmation.
+        let msg2 = make_text_message("wx_1", "chat_1", "/return", PluginType::Weixin);
+        let result2 = executor.handle_incoming_message_at(&msg2, t0 + 6_000).await.unwrap();
+        match result2 {
+            MessageResult::Action(resp) => {
+                let text = resp.text.unwrap();
+                assert!(text.contains("Already connected"), "got: {text}");
+            }
+            other => panic!("expected Action response for /return, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn slash_return_also_restores_from_handoff() {
+        let (executor, repo) = setup();
+        repo.add_authorized_user("wx_1", "weixin");
+        let t0 = 1_700_000_000_000_i64;
+        repo.sessions.lock().unwrap().push(AssistantSessionRow {
+            id: "sess_1".into(),
+            user_id: "user_wx_1".into(),
+            agent_type: "acp".into(),
+            conversation_id: Some("conv_spec".into()),
+            workspace: None,
+            chat_id: Some("chat_1".into()),
+            created_at: t0,
+            last_activity: t0,
+            home_conversation_id: Some("conv_home".into()),
+            idle_return_secs: Some(300),
+            handoff_updated_at: Some(t0),
+        });
+
+        let msg = make_text_message("wx_1", "chat_1", " /return ", PluginType::Weixin);
+        let result = executor.handle_incoming_message_at(&msg, t0 + 1_000).await.unwrap();
+        match result {
+            MessageResult::Action(resp) => {
+                assert!(resp.text.unwrap().contains("Returned to home conversation"));
+            }
+            other => panic!("expected Action response for /return, got {other:?}"),
+        }
+        assert_eq!(
+            repo.sessions.lock().unwrap()[0].conversation_id.as_deref(),
+            Some("conv_home")
+        );
+    }
+
+    #[tokio::test]
+    async fn lazy_idle_auto_return_in_action_executor_respects_runtime_claim() {
+        let runtime_state = Arc::new(ConversationRuntimeStateService::default());
+        let (executor, repo) = setup();
+        let executor = executor.with_runtime_state(Arc::clone(&runtime_state));
+        repo.add_authorized_user("wx_1", "weixin");
+
+        let t0 = 1_700_000_000_000_i64;
+        repo.sessions.lock().unwrap().push(AssistantSessionRow {
+            id: "sess_1".into(),
+            user_id: "user_wx_1".into(),
+            agent_type: "acp".into(),
+            conversation_id: Some("conv_spec".into()),
+            workspace: None,
+            chat_id: Some("chat_1".into()),
+            created_at: t0,
+            last_activity: t0,
+            home_conversation_id: Some("conv_home".into()),
+            idle_return_secs: Some(120),
+            handoff_updated_at: Some(t0),
+        });
+
+        // 1. Specialist is claimed + idle timeout exceeded -> must stay on conv_spec!
+        let claim = runtime_state.try_claim_turn("conv_spec", "turn_long").unwrap();
+        let msg1 = make_text_message("wx_1", "chat_1", "still working?", PluginType::Weixin);
+        let res1 = executor.handle_incoming_message_at(&msg1, t0 + 300_000).await.unwrap();
+        match res1 {
+            MessageResult::Dispatched { conversation_id, .. } => {
+                assert_eq!(conversation_id.as_deref(), Some("conv_spec"));
+            }
+            other => panic!("expected Dispatched, got {other:?}"),
+        }
+
+        // 2. Release claim, wait past idle timeout again -> must auto-return to conv_home!
+        drop(claim);
+        let msg2 = make_text_message("wx_1", "chat_1", "new topic", PluginType::Weixin);
+        let res2 = executor
+            .handle_incoming_message_at(&msg2, t0 + 300_000 + 120_001)
+            .await
+            .unwrap();
+        match res2 {
+            MessageResult::Dispatched { conversation_id, .. } => {
+                assert_eq!(conversation_id.as_deref(), Some("conv_home"));
+            }
+            other => panic!("expected Dispatched, got {other:?}"),
+        }
+        let persisted = repo.sessions.lock().unwrap()[0].clone();
+        assert_eq!(persisted.conversation_id.as_deref(), Some("conv_home"));
+        assert_eq!(persisted.idle_return_secs, None);
+    }
+
+    #[tokio::test]
+    async fn file_path_starting_with_slash_home_is_not_intercepted() {
+        let (executor, repo) = setup();
+        repo.add_authorized_user("wx_1", "weixin");
+
+        let msg = make_text_message("wx_1", "chat_1", "/home/clover/report.md", PluginType::Weixin);
+        let result = executor.handle_incoming_message(&msg).await.unwrap();
+        assert!(matches!(result, MessageResult::Dispatched { .. }));
+    }
+
+    #[tokio::test]
+    async fn media_caption_slash_home_is_not_intercepted_as_escape() {
+        let (executor, repo) = setup();
+        repo.add_authorized_user("tg_1", "telegram");
+
+        let t0 = 1_700_000_000_000_i64;
+        repo.sessions.lock().unwrap().push(AssistantSessionRow {
+            id: "sess_tg".into(),
+            user_id: "user_tg_1".into(),
+            agent_type: "acp".into(),
+            conversation_id: Some("conv_spec".into()),
+            workspace: None,
+            chat_id: Some("chat_tg".into()),
+            created_at: t0,
+            last_activity: t0,
+            home_conversation_id: Some("conv_home".into()),
+            idle_return_secs: Some(600),
+            handoff_updated_at: Some(t0),
+        });
+
+        let mut msg = make_text_message("tg_1", "chat_tg", "/home", PluginType::Telegram);
+        msg.content.content_type = MessageContentType::Photo;
+        msg.content.attachments = Some(vec![crate::types::UnifiedAttachment {
+            file_id: Some("/tmp/screenshot.png".into()),
+            file_name: Some("screenshot.png".into()),
+            mime_type: Some("image/png".into()),
+            file_size: Some(1234),
+            url: None,
+        }]);
+
+        let result = executor.handle_incoming_message_at(&msg, t0 + 1_000).await.unwrap();
+        match result {
+            MessageResult::Dispatched { conversation_id, .. } => {
+                assert_eq!(conversation_id.as_deref(), Some("conv_spec"));
+            }
+            other => panic!("expected Dispatched for media caption /home, got {other:?}"),
+        }
     }
 }

@@ -278,8 +278,40 @@ pub(crate) enum ChannelCommand {
     Capabilities,
     /// Send a text message, image, or file through an enabled channel.
     Send(ChannelSendArgs),
+    /// Hand off the active channel session to another conversation.
+    Handoff(ChannelHandoffArgs),
+    /// Return a handed-off channel session back to its home conversation.
+    Return(ChannelSessionTargetArgs),
+    /// Inspect the current channel session handoff status.
+    Status(ChannelSessionTargetArgs),
     #[command(external_subcommand)]
     Unknown(Vec<OsString>),
+}
+
+#[derive(Args, Debug, Clone)]
+pub(crate) struct ChannelHandoffArgs {
+    /// Target conversation ID to route subsequent channel messages to.
+    #[arg(long)]
+    pub to: Option<String>,
+    /// Idle auto-return threshold in seconds (0 or omitted disables idle auto-return).
+    #[arg(long)]
+    pub idle_return_secs: Option<i64>,
+    /// Optional channel platform filter (e.g. "weixin", "telegram").
+    #[arg(long)]
+    pub platform: Option<String>,
+    /// Optional explicit channel chat_id filter.
+    #[arg(long)]
+    pub chat_id: Option<String>,
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub(crate) struct ChannelSessionTargetArgs {
+    /// Optional channel platform filter (e.g. "weixin", "telegram").
+    #[arg(long)]
+    pub platform: Option<String>,
+    /// Optional explicit channel chat_id filter.
+    #[arg(long)]
+    pub chat_id: Option<String>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -1210,6 +1242,59 @@ mod tests {
             send_stdin.command,
             Some(Command::Channel(super::ChannelArgs {
                 command: super::ChannelCommand::Send(_)
+            }))
+        ));
+
+        let handoff_flags = Cli::try_parse_from([
+            "aioncore",
+            "channel",
+            "handoff",
+            "--to",
+            "conv_spec",
+            "--idle-return-secs",
+            "900",
+            "--platform",
+            "weixin",
+            "--chat-id",
+            "c1",
+        ])
+        .unwrap();
+        match handoff_flags.command {
+            Some(Command::Channel(super::ChannelArgs {
+                command: super::ChannelCommand::Handoff(args),
+            })) => {
+                assert_eq!(args.to.as_deref(), Some("conv_spec"));
+                assert_eq!(args.idle_return_secs, Some(900));
+                assert_eq!(args.platform.as_deref(), Some("weixin"));
+                assert_eq!(args.chat_id.as_deref(), Some("c1"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let handoff_stdin = Cli::try_parse_from(["aioncore", "channel", "handoff"]).unwrap();
+        assert!(matches!(
+            handoff_stdin.command,
+            Some(Command::Channel(super::ChannelArgs {
+                command: super::ChannelCommand::Handoff(_)
+            }))
+        ));
+
+        let ret = Cli::try_parse_from(["aioncore", "channel", "return", "--platform", "weixin"]).unwrap();
+        match ret.command {
+            Some(Command::Channel(super::ChannelArgs {
+                command: super::ChannelCommand::Return(args),
+            })) => {
+                assert_eq!(args.platform.as_deref(), Some("weixin"));
+                assert!(args.chat_id.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let status = Cli::try_parse_from(["aioncore", "channel", "status"]).unwrap();
+        assert!(matches!(
+            status.command,
+            Some(Command::Channel(super::ChannelArgs {
+                command: super::ChannelCommand::Status(_)
             }))
         ));
     }

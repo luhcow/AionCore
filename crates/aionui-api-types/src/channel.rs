@@ -115,6 +115,61 @@ pub struct ChannelSendResponse {
     pub message_id: Option<String>,
 }
 
+/// Request body for `POST /api/channel/handoff` and `POST /api/runtime/channel/handoff`.
+///
+/// Switches an active channel session's bound conversation to `to` while
+/// preserving its `home_conversation_id` and configuring an optional idle
+/// auto-return threshold.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ChannelHandoffRequest {
+    /// Target conversation ID to hand off the channel session to.
+    pub to: String,
+    /// Optional idle auto-return threshold in seconds (omitted or 0 disables auto-return).
+    #[serde(default)]
+    pub idle_return_secs: Option<i64>,
+    /// Optional channel platform filter (e.g. "weixin", "telegram").
+    #[serde(default)]
+    pub platform: Option<String>,
+    /// Optional explicit channel chat_id filter.
+    #[serde(default)]
+    pub chat_id: Option<String>,
+}
+
+/// Request body for `POST /api/channel/return` and `POST /api/runtime/channel/return`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ChannelReturnRequest {
+    /// Optional channel platform filter (e.g. "weixin", "telegram").
+    #[serde(default)]
+    pub platform: Option<String>,
+    /// Optional explicit channel chat_id filter.
+    #[serde(default)]
+    pub chat_id: Option<String>,
+}
+
+/// Query parameters for `GET /api/channel/status` and `GET /api/runtime/channel/status`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ChannelStatusQuery {
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub chat_id: Option<String>,
+}
+
+/// Response body for channel handoff / return / status endpoints.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChannelHandoffStatusResponse {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
+    pub conversation_id: Option<String>,
+    pub home_conversation_id: Option<String>,
+    pub idle_return_secs: Option<i64>,
+    pub handoff_updated_at: Option<TimestampMs>,
+    pub is_handed_off: bool,
+}
+
 /// Assistant binding request for a channel platform.
 ///
 /// New writes must use assistant identity only. Legacy backend / agent fields
@@ -270,6 +325,12 @@ pub struct ChannelSessionResponse {
     pub chat_id: Option<String>,
     pub created_at: TimestampMs,
     pub last_activity: TimestampMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_return_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_updated_at: Option<TimestampMs>,
 }
 
 // ---------------------------------------------------------------------------
@@ -680,6 +741,9 @@ mod tests {
             chat_id: Some("chat_123".into()),
             created_at: 1700000000000,
             last_activity: 1700001000000,
+            home_conversation_id: Some("conv_home".into()),
+            idle_return_secs: Some(600),
+            handoff_updated_at: Some(1700000500000),
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["id"], "sess_1");
@@ -690,6 +754,9 @@ mod tests {
         assert_eq!(json["chat_id"], "chat_123");
         assert_eq!(json["created_at"], 1700000000000_i64);
         assert_eq!(json["last_activity"], 1700001000000_i64);
+        assert_eq!(json["home_conversation_id"], "conv_home");
+        assert_eq!(json["idle_return_secs"], 600);
+        assert_eq!(json["handoff_updated_at"], 1700000500000_i64);
     }
 
     #[test]
@@ -703,11 +770,17 @@ mod tests {
             chat_id: None,
             created_at: 1700000000000,
             last_activity: 1700000000000,
+            home_conversation_id: None,
+            idle_return_secs: None,
+            handoff_updated_at: None,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert!(json.get("conversation_id").is_none());
         assert!(json.get("workspace").is_none());
         assert!(json.get("chat_id").is_none());
+        assert!(json.get("home_conversation_id").is_none());
+        assert!(json.get("idle_return_secs").is_none());
+        assert!(json.get("handoff_updated_at").is_none());
     }
 
     // -- I. WebSocket event payloads ------------------------------------------
@@ -849,9 +922,43 @@ mod tests {
             chat_id: Some("ch1".into()),
             created_at: 1000,
             last_activity: 2000,
+            home_conversation_id: Some("c0".into()),
+            idle_return_secs: Some(300),
+            handoff_updated_at: Some(1500),
         };
         let json = serde_json::to_string(&resp).unwrap();
         let parsed: ChannelSessionResponse = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, resp);
+    }
+
+    #[test]
+    fn test_channel_handoff_dtos_serde() {
+        let req: ChannelHandoffRequest = serde_json::from_value(json!({
+            "to": "conv_spec",
+            "idle_return_secs": 1800
+        }))
+        .unwrap();
+        assert_eq!(req.to, "conv_spec");
+        assert_eq!(req.idle_return_secs, Some(1800));
+        assert!(req.platform.is_none());
+        assert!(req.chat_id.is_none());
+
+        let resp = ChannelHandoffStatusResponse {
+            session_id: "sess_1".into(),
+            platform: Some("weixin".into()),
+            chat_id: Some("wx_chat".into()),
+            conversation_id: Some("conv_spec".into()),
+            home_conversation_id: Some("conv_home".into()),
+            idle_return_secs: Some(1800),
+            handoff_updated_at: Some(1700000000000),
+            is_handed_off: true,
+        };
+        let serialized = serde_json::to_value(&resp).unwrap();
+        assert_eq!(serialized["is_handed_off"], true);
+        assert_eq!(serialized["conversation_id"], "conv_spec");
+        assert_eq!(serialized["home_conversation_id"], "conv_home");
+        assert_eq!(serialized["idle_return_secs"], 1800);
+        let parsed: ChannelHandoffStatusResponse = serde_json::from_value(serialized).unwrap();
         assert_eq!(parsed, resp);
     }
 

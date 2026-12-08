@@ -2,7 +2,7 @@ use sqlx::SqlitePool;
 
 use crate::error::DbError;
 use crate::models::{AssistantSessionRow, AssistantUserRow, ChannelPluginRow, PairingCodeRow};
-use crate::repository::channel::{IChannelRepository, UpdatePluginStatusParams};
+use crate::repository::channel::{IChannelRepository, UpdatePluginStatusParams, UpdateSessionHandoffParams};
 
 /// SQLite-backed implementation of [`IChannelRepository`].
 #[derive(Clone, Debug)]
@@ -258,15 +258,13 @@ impl IChannelRepository for SqliteChannelRepository {
         Ok(row)
     }
 
-    async fn get_or_create_session(
+    async fn get_session_by_user_chat(
         &self,
         owner_user_id: &str,
         channel_user_id: &str,
         chat_id: &str,
-        new_row: &AssistantSessionRow,
-    ) -> Result<AssistantSessionRow, DbError> {
-        // Try to find an existing session first.
-        let existing = sqlx::query_as::<_, AssistantSessionRow>(
+    ) -> Result<Option<AssistantSessionRow>, DbError> {
+        let row = sqlx::query_as::<_, AssistantSessionRow>(
             "SELECT s.* FROM assistant_sessions s \
              JOIN assistant_users u ON u.id = s.user_id \
              WHERE u.owner_user_id = ? AND s.user_id = ? AND s.chat_id = ?",
@@ -276,6 +274,20 @@ impl IChannelRepository for SqliteChannelRepository {
         .bind(chat_id)
         .fetch_optional(&self.pool)
         .await?;
+        Ok(row)
+    }
+
+    async fn get_or_create_session(
+        &self,
+        owner_user_id: &str,
+        channel_user_id: &str,
+        chat_id: &str,
+        new_row: &AssistantSessionRow,
+    ) -> Result<AssistantSessionRow, DbError> {
+        // Try to find an existing session first.
+        let existing = self
+            .get_session_by_user_chat(owner_user_id, channel_user_id, chat_id)
+            .await?;
 
         if let Some(row) = existing {
             // Touch last_activity.
@@ -296,11 +308,17 @@ impl IChannelRepository for SqliteChannelRepository {
         sqlx::query(
             "INSERT INTO assistant_sessions \
                 (id, user_id, agent_type, conversation_id, workspace, \
-                 chat_id, created_at, last_activity) \
-             SELECT ?, ?, ?, ?, ?, ?, ?, ? \
+                 chat_id, created_at, last_activity, \
+                 home_conversation_id, idle_return_secs, handoff_updated_at) \
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
              WHERE EXISTS (
                  SELECT 1 FROM assistant_users
                  WHERE owner_user_id = ? AND id = ?
+             )
+             AND (
+                 ? IS NULL OR EXISTS (
+                     SELECT 1 FROM conversations WHERE id = ? AND user_id = ?
+                 )
              )
              AND (
                  ? IS NULL OR EXISTS (
@@ -316,14 +334,20 @@ impl IChannelRepository for SqliteChannelRepository {
         .bind(&new_row.chat_id)
         .bind(new_row.created_at)
         .bind(new_row.last_activity)
+        .bind(&new_row.home_conversation_id)
+        .bind(new_row.idle_return_secs)
+        .bind(new_row.handoff_updated_at)
         .bind(owner_user_id)
         .bind(channel_user_id)
-        // Cross-account guard: a bound conversation must belong to the same
-        // Core owner. NULL conversation_id (the current caller contract) is
-        // allowed; a conversation owned by another user makes the INSERT match
-        // zero rows, so get_session below returns NotFound.
+        // Cross-account guard: bound conversations must belong to the same
+        // Core owner. NULL conversation_id / home_conversation_id is allowed;
+        // a conversation owned by another user makes the INSERT match zero rows,
+        // so get_session below returns NotFound.
         .bind(&new_row.conversation_id)
         .bind(&new_row.conversation_id)
+        .bind(owner_user_id)
+        .bind(&new_row.home_conversation_id)
+        .bind(&new_row.home_conversation_id)
         .bind(owner_user_id)
         .execute(&self.pool)
         .await?;
@@ -366,7 +390,9 @@ impl IChannelRepository for SqliteChannelRepository {
         let now = aionui_common::now_ms();
         let result = sqlx::query(
             "UPDATE assistant_sessions \
-             SET conversation_id = ?, last_activity = ? \
+             SET conversation_id = ?, \
+                 home_conversation_id = COALESCE(home_conversation_id, ?), \
+                 last_activity = ? \
              WHERE id = ? \
                AND EXISTS (
                    SELECT 1 FROM assistant_users u
@@ -377,6 +403,7 @@ impl IChannelRepository for SqliteChannelRepository {
                    WHERE c.id = ? AND c.user_id = ?
                )",
         )
+        .bind(conversation_id)
         .bind(conversation_id)
         .bind(now)
         .bind(id)
@@ -415,6 +442,145 @@ impl IChannelRepository for SqliteChannelRepository {
             return Err(DbError::NotFound(format!("Session '{id}' not found")));
         }
         Ok(())
+    }
+
+    async fn update_session_handoff(
+        &self,
+        owner_user_id: &str,
+        id: &str,
+        params: &UpdateSessionHandoffParams,
+    ) -> Result<AssistantSessionRow, DbError> {
+        let result = if params.backfill_home_from_current {
+            sqlx::query(
+                "UPDATE assistant_sessions \
+                 SET home_conversation_id = COALESCE(?, home_conversation_id, conversation_id), \
+                     conversation_id = ?, \
+                     idle_return_secs = ?, \
+                     handoff_updated_at = ?, \
+                     last_activity = ? \
+                 WHERE id = ? \
+                   AND EXISTS (
+                       SELECT 1 FROM assistant_users u
+                       WHERE u.id = assistant_sessions.user_id AND u.owner_user_id = ?
+                   )
+                   AND (
+                       ? IS NULL OR EXISTS (
+                           SELECT 1 FROM conversations c
+                           WHERE c.id = ? AND c.user_id = ?
+                       )
+                   )
+                   AND (
+                       ? IS NULL OR EXISTS (
+                           SELECT 1 FROM conversations c
+                           WHERE c.id = ? AND c.user_id = ?
+                       )
+                   )",
+            )
+            .bind(&params.home_conversation_id)
+            .bind(&params.conversation_id)
+            .bind(params.idle_return_secs)
+            .bind(params.handoff_updated_at)
+            .bind(params.last_activity)
+            .bind(id)
+            .bind(owner_user_id)
+            .bind(&params.conversation_id)
+            .bind(&params.conversation_id)
+            .bind(owner_user_id)
+            .bind(&params.home_conversation_id)
+            .bind(&params.home_conversation_id)
+            .bind(owner_user_id)
+            .execute(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "UPDATE assistant_sessions \
+                 SET home_conversation_id = ?, \
+                     conversation_id = ?, \
+                     idle_return_secs = ?, \
+                     handoff_updated_at = ?, \
+                     last_activity = ? \
+                 WHERE id = ? \
+                   AND EXISTS (
+                       SELECT 1 FROM assistant_users u
+                       WHERE u.id = assistant_sessions.user_id AND u.owner_user_id = ?
+                   )
+                   AND (
+                       ? IS NULL OR EXISTS (
+                           SELECT 1 FROM conversations c
+                           WHERE c.id = ? AND c.user_id = ?
+                       )
+                   )
+                   AND (
+                       ? IS NULL OR EXISTS (
+                           SELECT 1 FROM conversations c
+                           WHERE c.id = ? AND c.user_id = ?
+                       )
+                   )",
+            )
+            .bind(&params.home_conversation_id)
+            .bind(&params.conversation_id)
+            .bind(params.idle_return_secs)
+            .bind(params.handoff_updated_at)
+            .bind(params.last_activity)
+            .bind(id)
+            .bind(owner_user_id)
+            .bind(&params.conversation_id)
+            .bind(&params.conversation_id)
+            .bind(owner_user_id)
+            .bind(&params.home_conversation_id)
+            .bind(&params.home_conversation_id)
+            .bind(owner_user_id)
+            .execute(&self.pool)
+            .await?
+        };
+
+        if result.rows_affected() == 0 {
+            let session_exists = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM assistant_sessions s \
+                 JOIN assistant_users u ON u.id = s.user_id \
+                 WHERE s.id = ? AND u.owner_user_id = ?",
+            )
+            .bind(id)
+            .bind(owner_user_id)
+            .fetch_one(&self.pool)
+            .await?;
+
+            if session_exists == 0 {
+                return Err(DbError::NotFound(format!("Session '{id}' not found")));
+            }
+
+            for conv_id in [
+                params.conversation_id.as_deref(),
+                params.home_conversation_id.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let conversation_owner =
+                    sqlx::query_scalar::<_, String>("SELECT user_id FROM conversations WHERE id = ?")
+                        .bind(conv_id)
+                        .fetch_optional(&self.pool)
+                        .await?;
+
+                match conversation_owner.as_deref() {
+                    Some(user_id) if user_id != owner_user_id => {
+                        return Err(DbError::Conflict(
+                            "CROSS_ACCOUNT_REFERENCE: channel session conversation belongs to another user".into(),
+                        ));
+                    }
+                    None => {
+                        return Err(DbError::NotFound(format!("Conversation '{conv_id}' not found")));
+                    }
+                    Some(_) => {}
+                }
+            }
+
+            return Err(DbError::NotFound(format!("Session '{id}' not found")));
+        }
+
+        self.get_session(owner_user_id, id)
+            .await?
+            .ok_or_else(|| DbError::NotFound(format!("Session '{id}' not found")))
     }
 
     async fn update_session_agent_type(&self, owner_user_id: &str, id: &str, agent_type: &str) -> Result<(), DbError> {
@@ -637,6 +803,9 @@ mod tests {
             chat_id: Some("chat-abc".into()),
             created_at: now,
             last_activity: now,
+            home_conversation_id: None,
+            idle_return_secs: None,
+            handoff_updated_at: None,
         }
     }
 
@@ -1187,6 +1356,291 @@ mod tests {
 
         let found = repo.get_session(OWNER_A, "sess-1").await.unwrap().unwrap();
         assert_eq!(found.conversation_id.as_deref(), Some("conv-42"));
+        assert_eq!(found.home_conversation_id.as_deref(), Some("conv-42"));
+
+        // Subsequent update_session_conversation keeps original home_conversation_id.
+        create_stub_conversation(db.pool(), OWNER_A, "conv-99").await;
+        repo.update_session_conversation(OWNER_A, "sess-1", "conv-99")
+            .await
+            .unwrap();
+        let found2 = repo.get_session(OWNER_A, "sess-1").await.unwrap().unwrap();
+        assert_eq!(found2.conversation_id.as_deref(), Some("conv-99"));
+        assert_eq!(found2.home_conversation_id.as_deref(), Some("conv-42"));
+    }
+
+    #[tokio::test]
+    async fn get_session_by_user_chat_does_not_mutate_last_activity() {
+        let (repo, _db) = setup().await;
+        repo.create_user(OWNER_A, &sample_user()).await.unwrap();
+
+        let original_ts = 1_700_000_000_000_i64;
+        let session = AssistantSessionRow {
+            created_at: original_ts,
+            last_activity: original_ts,
+            ..sample_session("usr-1")
+        };
+        repo.get_or_create_session(OWNER_A, "usr-1", "chat-abc", &session)
+            .await
+            .unwrap();
+
+        let fetched = repo
+            .get_session_by_user_chat(OWNER_A, "usr-1", "chat-abc")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetched.id, "sess-1");
+        assert_eq!(fetched.last_activity, original_ts);
+    }
+
+    #[tokio::test]
+    async fn update_session_handoff_backfills_legacy_home_and_returns() {
+        let (repo, db) = setup().await;
+        repo.create_user(OWNER_A, &sample_user()).await.unwrap();
+        create_stub_conversation(db.pool(), OWNER_A, "conv-home").await;
+        create_stub_conversation(db.pool(), OWNER_A, "conv-spec").await;
+
+        // Simulate a legacy row where conversation_id is set but home_conversation_id is NULL.
+        let legacy = AssistantSessionRow {
+            conversation_id: Some("conv-home".into()),
+            home_conversation_id: None,
+            ..sample_session("usr-1")
+        };
+        repo.get_or_create_session(OWNER_A, "usr-1", "chat-abc", &legacy)
+            .await
+            .unwrap();
+
+        let ts1 = 1_700_000_100_000_i64;
+        let handed_off = repo
+            .update_session_handoff(
+                OWNER_A,
+                "sess-1",
+                &UpdateSessionHandoffParams {
+                    conversation_id: Some("conv-spec".into()),
+                    home_conversation_id: None,
+                    backfill_home_from_current: true,
+                    idle_return_secs: Some(600),
+                    handoff_updated_at: Some(ts1),
+                    last_activity: ts1,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(handed_off.conversation_id.as_deref(), Some("conv-spec"));
+        assert_eq!(handed_off.home_conversation_id.as_deref(), Some("conv-home"));
+        assert_eq!(handed_off.idle_return_secs, Some(600));
+        assert_eq!(handed_off.handoff_updated_at, Some(ts1));
+        assert_eq!(handed_off.last_activity, ts1);
+
+        let ts2 = 1_700_000_200_000_i64;
+        let returned = repo
+            .update_session_handoff(
+                OWNER_A,
+                "sess-1",
+                &UpdateSessionHandoffParams {
+                    conversation_id: Some("conv-home".into()),
+                    home_conversation_id: Some("conv-home".into()),
+                    backfill_home_from_current: false,
+                    idle_return_secs: None,
+                    handoff_updated_at: Some(ts2),
+                    last_activity: ts2,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(returned.conversation_id.as_deref(), Some("conv-home"));
+        assert_eq!(returned.home_conversation_id.as_deref(), Some("conv-home"));
+        assert_eq!(returned.idle_return_secs, None);
+        assert_eq!(returned.handoff_updated_at, Some(ts2));
+        assert_eq!(returned.last_activity, ts2);
+    }
+
+    #[tokio::test]
+    async fn update_session_handoff_rejects_cross_owner_and_missing_conversation() {
+        let (repo, db) = setup().await;
+        create_owner(db.pool(), OWNER_B).await;
+        repo.create_user(OWNER_A, &sample_user()).await.unwrap();
+        create_stub_conversation(db.pool(), OWNER_A, "conv-home").await;
+        create_stub_conversation(db.pool(), OWNER_B, "conv-other-user").await;
+
+        repo.get_or_create_session(OWNER_A, "usr-1", "chat-abc", &sample_session("usr-1"))
+            .await
+            .unwrap();
+        repo.update_session_conversation(OWNER_A, "sess-1", "conv-home")
+            .await
+            .unwrap();
+
+        let cross_err = repo
+            .update_session_handoff(
+                OWNER_A,
+                "sess-1",
+                &UpdateSessionHandoffParams {
+                    conversation_id: Some("conv-other-user".into()),
+                    home_conversation_id: None,
+                    backfill_home_from_current: true,
+                    idle_return_secs: Some(300),
+                    handoff_updated_at: Some(1_700_000_300_000),
+                    last_activity: 1_700_000_300_000,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            cross_err,
+            DbError::Conflict(msg) if msg.starts_with("CROSS_ACCOUNT_REFERENCE:")
+        ));
+
+        let missing_err = repo
+            .update_session_handoff(
+                OWNER_A,
+                "sess-1",
+                &UpdateSessionHandoffParams {
+                    conversation_id: Some("conv-does-not-exist".into()),
+                    home_conversation_id: None,
+                    backfill_home_from_current: true,
+                    idle_return_secs: None,
+                    handoff_updated_at: Some(1_700_000_300_000),
+                    last_activity: 1_700_000_300_000,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(missing_err, DbError::NotFound(_)));
+
+        // Session must remain unchanged after rejected handoff attempts.
+        let untouched = repo.get_session(OWNER_A, "sess-1").await.unwrap().unwrap();
+        assert_eq!(untouched.conversation_id.as_deref(), Some("conv-home"));
+        assert_eq!(untouched.home_conversation_id.as_deref(), Some("conv-home"));
+    }
+
+    #[tokio::test]
+    async fn deleting_home_conversation_sets_home_conversation_id_to_null() {
+        let (repo, db) = setup().await;
+        repo.create_user(OWNER_A, &sample_user()).await.unwrap();
+        create_stub_conversation(db.pool(), OWNER_A, "conv-home").await;
+        create_stub_conversation(db.pool(), OWNER_A, "conv-spec").await;
+
+        repo.get_or_create_session(OWNER_A, "usr-1", "chat-abc", &sample_session("usr-1"))
+            .await
+            .unwrap();
+        repo.update_session_conversation(OWNER_A, "sess-1", "conv-home")
+            .await
+            .unwrap();
+        repo.update_session_handoff(
+            OWNER_A,
+            "sess-1",
+            &UpdateSessionHandoffParams {
+                conversation_id: Some("conv-spec".into()),
+                home_conversation_id: None,
+                backfill_home_from_current: true,
+                idle_return_secs: Some(600),
+                handoff_updated_at: Some(1_700_000_400_000),
+                last_activity: 1_700_000_400_000,
+            },
+        )
+        .await
+        .unwrap();
+
+        sqlx::query("DELETE FROM conversations WHERE id = ?")
+            .bind("conv-home")
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        let after = repo.get_session(OWNER_A, "sess-1").await.unwrap().unwrap();
+        assert_eq!(after.conversation_id.as_deref(), Some("conv-spec"));
+        assert_eq!(after.home_conversation_id, None);
+    }
+
+    #[tokio::test]
+    async fn migration_045_upgrades_legacy_assistant_sessions_and_is_idempotent() {
+        use sqlx::pool::PoolOptions;
+        use sqlx::sqlite::SqliteConnectOptions;
+        use std::str::FromStr;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("legacy_pre_045.db");
+
+        // 1. Run migrations 1..=44 on a fresh file DB.
+        let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", db_path.display()))
+            .unwrap()
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = PoolOptions::<sqlx::Sqlite>::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+
+        let all_migrations = sqlx::migrate!();
+        let pre_045: Vec<_> = all_migrations.iter().filter(|m| m.version < 45).cloned().collect();
+        let pre_migrator = sqlx::migrate::Migrator {
+            migrations: std::borrow::Cow::Owned(pre_045),
+            ignore_missing: true,
+            locking: true,
+            no_tx: false,
+        };
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::query("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        pre_migrator.run(&mut *conn).await.unwrap();
+        sqlx::query("PRAGMA foreign_keys = ON; PRAGMA legacy_alter_table = OFF")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+
+        // Seed system user, conversation, channel user, and two legacy sessions (bound + unbound).
+        create_owner(&pool, OWNER_A).await;
+        create_stub_conversation(&pool, OWNER_A, "conv-legacy-home").await;
+        let now = aionui_common::now_ms();
+        sqlx::query(
+            "INSERT INTO assistant_users \
+                (id, owner_user_id, platform_user_id, platform_type, display_name, authorized_at) \
+             VALUES ('usr-legacy', ?, 'wx_1', 'weixin', 'Legacy', ?)",
+        )
+        .bind(OWNER_A)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO assistant_sessions \
+                (id, user_id, agent_type, conversation_id, workspace, chat_id, created_at, last_activity) \
+             VALUES ('sess-bound', 'usr-legacy', 'acp', 'conv-legacy-home', NULL, 'chat-1', ?, ?), \
+                    ('sess-unbound', 'usr-legacy', 'acp', NULL, NULL, 'chat-2', ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        // 2. Open via init_database (runs migration 045) and verify backfill.
+        let upgraded = crate::init_database(&db_path).await.unwrap();
+        let repo = SqliteChannelRepository::new(upgraded.pool().clone());
+
+        let bound = repo.get_session(OWNER_A, "sess-bound").await.unwrap().unwrap();
+        assert_eq!(bound.conversation_id.as_deref(), Some("conv-legacy-home"));
+        assert_eq!(bound.home_conversation_id.as_deref(), Some("conv-legacy-home"));
+        assert_eq!(bound.idle_return_secs, None);
+        assert_eq!(bound.handoff_updated_at, None);
+
+        let unbound = repo.get_session(OWNER_A, "sess-unbound").await.unwrap().unwrap();
+        assert_eq!(unbound.conversation_id, None);
+        assert_eq!(unbound.home_conversation_id, None);
+        upgraded.close().await;
+
+        // 3. Re-open via init_database to confirm idempotent startup.
+        let reopened = crate::init_database(&db_path).await.unwrap();
+        let repo2 = SqliteChannelRepository::new(reopened.pool().clone());
+        let bound_again = repo2.get_session(OWNER_A, "sess-bound").await.unwrap().unwrap();
+        assert_eq!(bound_again.home_conversation_id.as_deref(), Some("conv-legacy-home"));
+        reopened.close().await;
     }
 
     #[tokio::test]

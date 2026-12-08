@@ -241,6 +241,9 @@ async fn send_to_agent_warms_cold_task_before_returning_stream_subscription() {
         chat_id: Some("7088048016".to_owned()),
         created_at: 1,
         last_activity: 1,
+        home_conversation_id: None,
+        idle_return_secs: None,
+        handoff_updated_at: None,
     };
 
     for platform in [
@@ -319,6 +322,9 @@ async fn send_to_agent_persists_assistant_snapshot_for_channel_bound_assistant()
         chat_id: Some("7088048016".to_owned()),
         created_at: 1,
         last_activity: 1,
+        home_conversation_id: None,
+        idle_return_secs: None,
+        handoff_updated_at: None,
     };
 
     let result = message_svc
@@ -396,6 +402,9 @@ async fn send_to_agent_rejects_unresolvable_channel_assistant_binding() {
         chat_id: Some("7088048017".to_owned()),
         created_at: 1,
         last_activity: 1,
+        home_conversation_id: None,
+        idle_return_secs: None,
+        handoff_updated_at: None,
     };
 
     let err = message_svc
@@ -456,6 +465,9 @@ async fn send_to_agent_without_saved_binding_defaults_to_bare_aionrs_assistant()
         chat_id: Some("7088048018".to_owned()),
         created_at: 1,
         last_activity: 1,
+        home_conversation_id: None,
+        idle_return_secs: None,
+        handoff_updated_at: None,
     };
 
     let result = message_svc
@@ -534,6 +546,9 @@ async fn send_to_agent_without_assistant_name_falls_back_to_legacy_channel_name(
         chat_id: Some("7088048016".to_owned()),
         created_at: 1,
         last_activity: 1,
+        home_conversation_id: None,
+        idle_return_secs: None,
+        handoff_updated_at: None,
     };
 
     let result = message_svc

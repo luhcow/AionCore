@@ -84,9 +84,10 @@ pub use auth::{
 };
 pub use channel::{
     ApprovePairingRequest, BridgeResponse, ChannelAssistantSettingRequest, ChannelAssistantSettingResponse,
-    ChannelDefaultModelSetting, ChannelPlatformSettingsResponse, ChannelSendRequest, ChannelSendResponse,
-    ChannelSessionResponse, ChannelUserResponse, DisablePluginRequest, EnablePluginRequest, PairingRequestResponse,
-    PairingRequestedPayload, PluginStatusChangedPayload, PluginStatusResponse, RejectPairingRequest, RevokeUserRequest,
+    ChannelDefaultModelSetting, ChannelHandoffRequest, ChannelHandoffStatusResponse, ChannelPlatformSettingsResponse,
+    ChannelReturnRequest, ChannelSendRequest, ChannelSendResponse, ChannelSessionResponse, ChannelStatusQuery,
+    ChannelUserResponse, DisablePluginRequest, EnablePluginRequest, PairingRequestResponse, PairingRequestedPayload,
+    PluginStatusChangedPayload, PluginStatusResponse, RejectPairingRequest, RevokeUserRequest,
     SyncChannelSettingsRequest, TestPluginExtraConfig, TestPluginRequest, TestPluginResponse, UserAuthorizedPayload,
 };
 pub use chat_file::ChatFileRef;

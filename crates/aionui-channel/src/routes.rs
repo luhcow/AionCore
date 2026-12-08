@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Extension, Json, Path, State};
+use axum::extract::{Extension, Json, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post, put};
 use tracing::warn;
@@ -12,9 +12,10 @@ use tracing::warn;
 use aionui_ai_agent::{RuntimeTokenScope, RuntimeTokenService, TEAM_RUNTIME_TOKEN_SESSION_GENERATION};
 use aionui_api_types::{
     ApiResponse, ApprovePairingRequest, BridgeResponse, ChannelAssistantSettingRequest, ChannelDefaultModelSetting,
-    ChannelPlatformSettingsResponse, ChannelSendRequest, ChannelSendResponse, ChannelSessionResponse,
-    ChannelUserResponse, DisablePluginRequest, EnablePluginRequest, PairingRequestResponse, PluginStatusResponse,
-    RejectPairingRequest, RevokeUserRequest, SyncChannelSettingsRequest, TestPluginRequest, TestPluginResponse,
+    ChannelHandoffRequest, ChannelHandoffStatusResponse, ChannelPlatformSettingsResponse, ChannelReturnRequest,
+    ChannelSendRequest, ChannelSendResponse, ChannelSessionResponse, ChannelStatusQuery, ChannelUserResponse,
+    DisablePluginRequest, EnablePluginRequest, PairingRequestResponse, PluginStatusResponse, RejectPairingRequest,
+    RevokeUserRequest, SyncChannelSettingsRequest, TestPluginRequest, TestPluginResponse,
 };
 use aionui_auth::CurrentUser;
 use aionui_common::ApiError;
@@ -26,7 +27,7 @@ use crate::channel_settings::ChannelSettingsService;
 use crate::error::ChannelError;
 use crate::manager::{ChannelManager, PluginFactory};
 use crate::pairing::PairingService;
-use crate::session::SessionManager;
+use crate::session::{SessionManager, is_handed_off};
 use crate::types::{
     OutgoingMessageType, PluginConfig, PluginConfigOptions, PluginCredentials, PluginType, UnifiedOutgoingMessage,
 };
@@ -121,6 +122,10 @@ pub fn channel_routes(state: ChannelRouterState) -> Router {
         .route("/api/channel/users/revoke", post(revoke_user))
         // Session management
         .route("/api/channel/sessions", get(get_active_sessions))
+        // Dynamic channel handoff routing
+        .route("/api/channel/handoff", post(handoff_channel))
+        .route("/api/channel/return", post(return_channel))
+        .route("/api/channel/status", get(status_channel))
         // Proactive outbound send
         .route("/api/channel/send", post(send_channel_message))
         // Settings sync
@@ -154,6 +159,9 @@ pub fn weixin_login_route(state: ChannelRouterState) -> Router {
 pub fn channel_runtime_routes(state: ChannelRouterState) -> Router {
     Router::new()
         .route("/api/runtime/channel/send", post(send_channel_message_runtime))
+        .route("/api/runtime/channel/handoff", post(handoff_channel_runtime))
+        .route("/api/runtime/channel/return", post(return_channel_runtime))
+        .route("/api/runtime/channel/status", get(status_channel_runtime))
         .with_state(state)
 }
 
@@ -607,6 +615,9 @@ async fn get_active_sessions(
             chat_id: r.chat_id,
             created_at: r.created_at,
             last_activity: r.last_activity,
+            home_conversation_id: r.home_conversation_id,
+            idle_return_secs: r.idle_return_secs,
+            handoff_updated_at: r.handoff_updated_at,
         })
         .collect();
     Ok(Json(ApiResponse::ok(responses)))
@@ -796,7 +807,7 @@ fn required_runtime_header(headers: &HeaderMap, name: &'static str) -> Result<St
         .ok_or_else(|| ApiError::Unauthorized("runtime auth failed".into()))
 }
 
-fn authenticate_runtime_caller(state: &ChannelRouterState, headers: &HeaderMap) -> Result<String, ApiError> {
+fn authenticate_runtime_caller(state: &ChannelRouterState, headers: &HeaderMap) -> Result<(String, String), ApiError> {
     let user_id = required_runtime_header(headers, HEADER_USER_ID)?;
     let conversation_id = required_runtime_header(headers, HEADER_CONVERSATION_ID)?;
     let token = required_runtime_header(headers, HEADER_RUNTIME_TOKEN)?;
@@ -810,7 +821,7 @@ fn authenticate_runtime_caller(state: &ChannelRouterState, headers: &HeaderMap) 
             TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
         )
         .map_err(|_| ApiError::Unauthorized("runtime auth failed".into()))?;
-    Ok(user_id)
+    Ok((user_id, conversation_id))
 }
 
 fn high_trust_collab_enabled() -> bool {
@@ -856,6 +867,7 @@ async fn resolve_target_owner_user_id(
 async fn send_channel_message_inner(
     state: &ChannelRouterState,
     caller_user_id: &str,
+    caller_conversation_id: Option<&str>,
     req: ChannelSendRequest,
 ) -> Result<ChannelSendResponse, ApiError> {
     let platform = PluginType::from_str_opt(req.platform.trim())
@@ -933,6 +945,28 @@ async fn send_channel_message_inner(
         .send_message(&target_owner_user_id, &platform_str, &chat_id, outgoing)
         .await?;
 
+    // Best-effort refresh `last_activity` when the currently bound conversation
+    // sends an outbound reply to its own user's chat, so long-running specialist
+    // tasks do not immediately trip lazy idle auto-return on the user's next reply.
+    if let Some(caller_cid) = caller_conversation_id
+        && target_owner_user_id == caller_user_id
+        && let Ok(resolved) = resolve_target_session(
+            state,
+            &target_owner_user_id,
+            Some(caller_cid),
+            Some(&platform_str),
+            Some(&chat_id),
+            true,
+        )
+        .await
+        && resolved.session.conversation_id.as_deref() == Some(caller_cid)
+    {
+        let _ = state
+            .session_manager
+            .touch_activity_if_bound(&target_owner_user_id, &resolved.session.id, caller_cid)
+            .await;
+    }
+
     Ok(ChannelSendResponse {
         success: true,
         platform: platform_str,
@@ -949,7 +983,7 @@ async fn send_channel_message(
     body: Result<Json<ChannelSendRequest>, JsonRejection>,
 ) -> Result<Json<ApiResponse<ChannelSendResponse>>, ApiError> {
     let Json(req) = body.map_err(ApiError::from)?;
-    let resp = send_channel_message_inner(&state, &user.id, req).await?;
+    let resp = send_channel_message_inner(&state, &user.id, None, req).await?;
     Ok(Json(ApiResponse::ok(resp)))
 }
 
@@ -960,9 +994,287 @@ async fn send_channel_message_runtime(
     headers: HeaderMap,
     body: Result<Json<ChannelSendRequest>, JsonRejection>,
 ) -> Result<Json<ApiResponse<ChannelSendResponse>>, ApiError> {
-    let caller_user_id = authenticate_runtime_caller(&state, &headers)?;
+    let (caller_user_id, caller_conversation_id) = authenticate_runtime_caller(&state, &headers)?;
     let Json(req) = body.map_err(ApiError::from)?;
-    let resp = send_channel_message_inner(&state, &caller_user_id, req).await?;
+    let resp = send_channel_message_inner(&state, &caller_user_id, Some(&caller_conversation_id), req).await?;
+    Ok(Json(ApiResponse::ok(resp)))
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic channel handoff / return / status handlers
+// ---------------------------------------------------------------------------
+
+struct ResolvedTargetSession {
+    session: aionui_db::models::AssistantSessionRow,
+    platform: Option<String>,
+}
+
+fn build_handoff_status_response(
+    session: aionui_db::models::AssistantSessionRow,
+    platform: Option<String>,
+) -> ChannelHandoffStatusResponse {
+    let handed_off = is_handed_off(&session);
+    ChannelHandoffStatusResponse {
+        session_id: session.id,
+        platform,
+        chat_id: session.chat_id,
+        conversation_id: session.conversation_id,
+        home_conversation_id: session.home_conversation_id,
+        idle_return_secs: session.idle_return_secs,
+        handoff_updated_at: session.handoff_updated_at,
+        is_handed_off: handed_off,
+    }
+}
+
+/// Resolves the target channel session owned by `owner_user_id`.
+///
+/// Filtering and selection precedence:
+/// 1. Restrict strictly to `owner_user_id`'s sessions (and optional `platform` / `chat_id`).
+/// 2. Prefer a session currently bound to `caller_conversation_id`.
+/// 3. Otherwise prefer a session whose `home_conversation_id` equals `caller_conversation_id`.
+/// 4. When `require_caller_binding` is `true` and `caller_conversation_id` is `Some(_)`,
+///    reject unmatched runtime callers with `409 Conflict` so a stale or unrelated
+///    conversation cannot hijack or terminate another conversation's active handoff.
+/// 5. Otherwise fall back to the most recently active matching session for `owner_user_id`.
+async fn resolve_target_session(
+    state: &ChannelRouterState,
+    owner_user_id: &str,
+    caller_conversation_id: Option<&str>,
+    platform_filter: Option<&str>,
+    chat_id_filter: Option<&str>,
+    require_caller_binding: bool,
+) -> Result<ResolvedTargetSession, ApiError> {
+    let normalized_platform = match platform_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let pt = PluginType::from_str_opt(raw)
+                .ok_or_else(|| ApiError::BadRequest(format!("Invalid platform: {raw}")))?;
+            Some(pt.to_string())
+        }
+        None => None,
+    };
+    let normalized_chat_id = chat_id_filter.map(str::trim).filter(|s| !s.is_empty());
+
+    let users = state
+        .repo
+        .get_all_users(owner_user_id)
+        .await
+        .map_err(db_error_to_api_error)?;
+    let user_platforms: HashMap<String, String> = users.into_iter().map(|u| (u.id, u.platform_type)).collect();
+
+    let sessions = state
+        .repo
+        .get_all_sessions(owner_user_id)
+        .await
+        .map_err(db_error_to_api_error)?;
+
+    let candidates: Vec<(aionui_db::models::AssistantSessionRow, Option<String>)> = sessions
+        .into_iter()
+        .filter_map(|s| {
+            let plat = user_platforms.get(&s.user_id).cloned();
+            if let Some(ref want_plat) = normalized_platform
+                && plat.as_deref() != Some(want_plat.as_str())
+            {
+                return None;
+            }
+            if let Some(want_chat) = normalized_chat_id
+                && s.chat_id.as_deref() != Some(want_chat)
+            {
+                return None;
+            }
+            Some((s, plat))
+        })
+        .collect();
+
+    if candidates.is_empty() {
+        return Err(ApiError::NotFound("No active channel session found".into()));
+    }
+
+    if let Some(caller_cid) = caller_conversation_id {
+        if let Some((s, plat)) = candidates
+            .iter()
+            .filter(|(s, _)| s.conversation_id.as_deref() == Some(caller_cid))
+            .max_by_key(|(s, _)| s.last_activity)
+        {
+            return Ok(ResolvedTargetSession {
+                session: s.clone(),
+                platform: plat.clone(),
+            });
+        }
+        if let Some((s, plat)) = candidates
+            .iter()
+            .filter(|(s, _)| s.home_conversation_id.as_deref() == Some(caller_cid))
+            .max_by_key(|(s, _)| s.last_activity)
+        {
+            return Ok(ResolvedTargetSession {
+                session: s.clone(),
+                platform: plat.clone(),
+            });
+        }
+        if require_caller_binding {
+            return Err(ApiError::Conflict(
+                "Current conversation is not bound to the target channel session".into(),
+            ));
+        }
+    }
+
+    let (session, platform) = candidates
+        .into_iter()
+        .max_by_key(|(s, _)| s.last_activity)
+        .ok_or_else(|| ApiError::NotFound("No active channel session found".into()))?;
+    Ok(ResolvedTargetSession { session, platform })
+}
+
+async fn handoff_channel_inner(
+    state: &ChannelRouterState,
+    owner_user_id: &str,
+    caller_conversation_id: Option<&str>,
+    req: ChannelHandoffRequest,
+) -> Result<ChannelHandoffStatusResponse, ApiError> {
+    let target_conv = req.to.trim();
+    if target_conv.is_empty() {
+        return Err(ApiError::BadRequest(
+            "Target conversation_id ('to') must not be empty".into(),
+        ));
+    }
+    if let Some(secs) = req.idle_return_secs
+        && secs < 0
+    {
+        return Err(ApiError::BadRequest("idle_return_secs must be non-negative".into()));
+    }
+
+    let resolved = resolve_target_session(
+        state,
+        owner_user_id,
+        caller_conversation_id,
+        req.platform.as_deref(),
+        req.chat_id.as_deref(),
+        caller_conversation_id.is_some(),
+    )
+    .await?;
+
+    let updated = state
+        .session_manager
+        .handoff_to(owner_user_id, &resolved.session.id, target_conv, req.idle_return_secs)
+        .await?;
+
+    Ok(build_handoff_status_response(updated, resolved.platform))
+}
+
+async fn return_channel_inner(
+    state: &ChannelRouterState,
+    owner_user_id: &str,
+    caller_conversation_id: Option<&str>,
+    req: ChannelReturnRequest,
+) -> Result<ChannelHandoffStatusResponse, ApiError> {
+    let resolved = resolve_target_session(
+        state,
+        owner_user_id,
+        caller_conversation_id,
+        req.platform.as_deref(),
+        req.chat_id.as_deref(),
+        caller_conversation_id.is_some(),
+    )
+    .await?;
+
+    let outcome = state
+        .session_manager
+        .return_to_home(owner_user_id, &resolved.session.id)
+        .await?;
+
+    Ok(build_handoff_status_response(outcome.session, resolved.platform))
+}
+
+async fn status_channel_inner(
+    state: &ChannelRouterState,
+    owner_user_id: &str,
+    caller_conversation_id: Option<&str>,
+    query: ChannelStatusQuery,
+) -> Result<ChannelHandoffStatusResponse, ApiError> {
+    let resolved = resolve_target_session(
+        state,
+        owner_user_id,
+        caller_conversation_id,
+        query.platform.as_deref(),
+        query.chat_id.as_deref(),
+        false,
+    )
+    .await?;
+
+    Ok(build_handoff_status_response(resolved.session, resolved.platform))
+}
+
+fn parse_optional_return_body(bytes: &[u8]) -> Result<ChannelReturnRequest, ApiError> {
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(ChannelReturnRequest::default());
+    }
+    serde_json::from_slice::<ChannelReturnRequest>(bytes)
+        .map_err(|err| ApiError::BadRequest(format!("Invalid JSON body: {err}")))
+}
+
+/// `POST /api/channel/handoff` — hand off a channel session to another conversation owned by the caller.
+async fn handoff_channel(
+    State(state): State<ChannelRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    body: Result<Json<ChannelHandoffRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<ChannelHandoffStatusResponse>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    let resp = handoff_channel_inner(&state, &user.id, None, req).await?;
+    Ok(Json(ApiResponse::ok(resp)))
+}
+
+/// `POST /api/channel/return` — return a handed-off channel session to its home conversation.
+async fn return_channel(
+    State(state): State<ChannelRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    body: axum::body::Bytes,
+) -> Result<Json<ApiResponse<ChannelHandoffStatusResponse>>, ApiError> {
+    let req = parse_optional_return_body(&body)?;
+    let resp = return_channel_inner(&state, &user.id, None, req).await?;
+    Ok(Json(ApiResponse::ok(resp)))
+}
+
+/// `GET /api/channel/status` — inspect current handoff status for a channel session.
+async fn status_channel(
+    State(state): State<ChannelRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Query(query): Query<ChannelStatusQuery>,
+) -> Result<Json<ApiResponse<ChannelHandoffStatusResponse>>, ApiError> {
+    let resp = status_channel_inner(&state, &user.id, None, query).await?;
+    Ok(Json(ApiResponse::ok(resp)))
+}
+
+/// `POST /api/runtime/channel/handoff` — agent runtime route for channel handoff.
+async fn handoff_channel_runtime(
+    State(state): State<ChannelRouterState>,
+    headers: HeaderMap,
+    body: Result<Json<ChannelHandoffRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<ChannelHandoffStatusResponse>>, ApiError> {
+    let (caller_user_id, caller_conversation_id) = authenticate_runtime_caller(&state, &headers)?;
+    let Json(req) = body.map_err(ApiError::from)?;
+    let resp = handoff_channel_inner(&state, &caller_user_id, Some(&caller_conversation_id), req).await?;
+    Ok(Json(ApiResponse::ok(resp)))
+}
+
+/// `POST /api/runtime/channel/return` — agent runtime route to return channel session to home.
+async fn return_channel_runtime(
+    State(state): State<ChannelRouterState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<ApiResponse<ChannelHandoffStatusResponse>>, ApiError> {
+    let (caller_user_id, caller_conversation_id) = authenticate_runtime_caller(&state, &headers)?;
+    let req = parse_optional_return_body(&body)?;
+    let resp = return_channel_inner(&state, &caller_user_id, Some(&caller_conversation_id), req).await?;
+    Ok(Json(ApiResponse::ok(resp)))
+}
+
+/// `GET /api/runtime/channel/status` — agent runtime route to inspect channel handoff status.
+async fn status_channel_runtime(
+    State(state): State<ChannelRouterState>,
+    headers: HeaderMap,
+    Query(query): Query<ChannelStatusQuery>,
+) -> Result<Json<ApiResponse<ChannelHandoffStatusResponse>>, ApiError> {
+    let (caller_user_id, caller_conversation_id) = authenticate_runtime_caller(&state, &headers)?;
+    let resp = status_channel_inner(&state, &caller_user_id, Some(&caller_conversation_id), query).await?;
     Ok(Json(ApiResponse::ok(resp)))
 }
 
@@ -1380,8 +1692,9 @@ mod tests {
         }
     }
 
-    async fn build_test_router_state() -> (
+    async fn build_test_router_state_with_pool() -> (
         ChannelRouterState,
+        aionui_db::SqlitePool,
         Arc<std::sync::Mutex<Vec<(String, UnifiedOutgoingMessage)>>>,
         tempfile::TempDir,
     ) {
@@ -1392,7 +1705,7 @@ mod tests {
         let repo: Arc<dyn IChannelRepository> = Arc::new(aionui_db::SqliteChannelRepository::new(pool.clone()));
         let pref_repo: Arc<dyn aionui_db::IClientPreferenceRepository> =
             Arc::new(aionui_db::SqliteClientPreferenceRepository::new(pool.clone()));
-        let user_repo: Arc<dyn IUserRepository> = Arc::new(aionui_db::SqliteUserRepository::new(pool));
+        let user_repo: Arc<dyn IUserRepository> = Arc::new(aionui_db::SqliteUserRepository::new(pool.clone()));
         let runtime_token_service = Arc::new(RuntimeTokenService::new());
         let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(16));
         let (msg_tx, _msg_rx) = tokio::sync::mpsc::channel(16);
@@ -1431,6 +1744,15 @@ mod tests {
             user_repo,
             runtime_token_service,
         };
+        (state, pool, sent, tmp)
+    }
+
+    async fn build_test_router_state() -> (
+        ChannelRouterState,
+        Arc<std::sync::Mutex<Vec<(String, UnifiedOutgoingMessage)>>>,
+        tempfile::TempDir,
+    ) {
+        let (state, _pool, sent, tmp) = build_test_router_state_with_pool().await;
         (state, sent, tmp)
     }
 
@@ -1561,6 +1883,9 @@ mod tests {
                     chat_id: Some("old_chat@im.wechat".into()),
                     created_at: 100,
                     last_activity: 100,
+                    home_conversation_id: None,
+                    idle_return_secs: None,
+                    handoff_updated_at: None,
                 },
             )
             .await
@@ -1580,6 +1905,9 @@ mod tests {
                     chat_id: Some("latest_chat@im.wechat".into()),
                     created_at: 200,
                     last_activity: 900,
+                    home_conversation_id: None,
+                    idle_return_secs: None,
+                    handoff_updated_at: None,
                 },
             )
             .await
@@ -1813,6 +2141,9 @@ mod tests {
                     chat_id: Some("bob_chat@im.wechat".into()),
                     created_at: 100,
                     last_activity: 500,
+                    home_conversation_id: None,
+                    idle_return_secs: None,
+                    handoff_updated_at: None,
                 },
             )
             .await
@@ -1903,5 +2234,898 @@ mod tests {
         assert_eq!(api_err.status_code(), StatusCode::CONFLICT);
         assert_eq!(api_err.error_code(), "WEIXIN_CONTEXT_TOKEN_EXPIRED");
         assert!(api_err.public_message().contains("WeChat"));
+    }
+
+    // ── Channel handoff / return / status route tests ─────────────────
+
+    async fn seed_test_conversation(pool: &aionui_db::SqlitePool, owner_user_id: &str, conv_id: &str) {
+        use aionui_db::IConversationRepository;
+        let now = aionui_common::now_ms();
+        let conv_repo = aionui_db::SqliteConversationRepository::new(pool.clone());
+        conv_repo
+            .create(&aionui_db::models::ConversationRow {
+                id: conv_id.to_owned(),
+                user_id: owner_user_id.to_owned(),
+                name: conv_id.to_owned(),
+                r#type: "acp".to_owned(),
+                extra: "{}".to_owned(),
+                model: None,
+                status: Some("finished".to_owned()),
+                source: None,
+                channel_chat_id: None,
+                pinned: false,
+                pinned_at: None,
+                created_at: now,
+                updated_at: now,
+                project_id: None,
+                folder_id: None,
+                name_source: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn call_runtime_route(
+        state: ChannelRouterState,
+        method: &str,
+        uri: &str,
+        user_id: Option<&str>,
+        conversation_id: Option<&str>,
+        token: Option<&str>,
+        body: Option<String>,
+    ) -> axum::response::Response {
+        use tower::ServiceExt;
+        let app = channel_runtime_routes(state);
+        let mut builder = axum::http::Request::builder().method(method).uri(uri);
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        if let Some(u) = user_id {
+            builder = builder.header(HEADER_USER_ID, u);
+        }
+        if let Some(c) = conversation_id {
+            builder = builder.header(HEADER_CONVERSATION_ID, c);
+        }
+        if let Some(t) = token {
+            builder = builder.header(HEADER_RUNTIME_TOKEN, t);
+        }
+        let req = builder.body(axum::body::Body::from(body.unwrap_or_default())).unwrap();
+        app.oneshot(req).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn runtime_channel_handoff_lifecycle_and_auth_checks() {
+        let (state, pool, _sent, _tmp) = build_test_router_state_with_pool().await;
+        let owner = state.user_repo.create_user("owner_alice", "hash_a").await.unwrap();
+        let other = state.user_repo.create_user("other_bob", "hash_b").await.unwrap();
+
+        seed_test_conversation(&pool, &owner.id, "conv_home").await;
+        seed_test_conversation(&pool, &owner.id, "conv_spec").await;
+        seed_test_conversation(&pool, &other.id, "conv_foreign").await;
+
+        state
+            .repo
+            .create_user(
+                &owner.id,
+                &aionui_db::models::AssistantUserRow {
+                    id: "au_alice".into(),
+                    owner_user_id: owner.id.clone(),
+                    platform_user_id: "wx_alice".into(),
+                    platform_type: "weixin".into(),
+                    display_name: Some("Alice".into()),
+                    authorized_at: 100,
+                    last_active: Some(200),
+                    session_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        let sess = state
+            .repo
+            .get_or_create_session(
+                &owner.id,
+                "au_alice",
+                "alice_chat@im.wechat",
+                &aionui_db::models::AssistantSessionRow {
+                    id: "sess_alice".into(),
+                    user_id: "au_alice".into(),
+                    agent_type: "acp".into(),
+                    conversation_id: None,
+                    workspace: None,
+                    chat_id: Some("alice_chat@im.wechat".into()),
+                    created_at: 100,
+                    last_activity: 100,
+                    home_conversation_id: None,
+                    idle_return_secs: None,
+                    handoff_updated_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .session_manager
+            .bind_conversation(&owner.id, &sess.id, "conv_home")
+            .await
+            .unwrap();
+
+        let home_token = state
+            .runtime_token_service
+            .issue(
+                &owner.id,
+                "conv_home",
+                TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
+                [RuntimeTokenScope::ConversationHelper],
+            )
+            .token;
+        let spec_token = state
+            .runtime_token_service
+            .issue(
+                &owner.id,
+                "conv_spec",
+                TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
+                [RuntimeTokenScope::ConversationHelper],
+            )
+            .token;
+
+        // 1. Missing runtime auth -> 401 on all 3 endpoints
+        let unauth_status = call_runtime_route(
+            state.clone(),
+            "GET",
+            "/api/runtime/channel/status",
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(unauth_status.status(), StatusCode::UNAUTHORIZED);
+
+        let unauth_handoff = call_runtime_route(
+            state.clone(),
+            "POST",
+            "/api/runtime/channel/handoff",
+            None,
+            None,
+            None,
+            Some(r#"{"to":"conv_spec"}"#.into()),
+        )
+        .await;
+        assert_eq!(unauth_handoff.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Initial status reports home conversation, is_handed_off = false
+        let status_resp = call_runtime_route(
+            state.clone(),
+            "GET",
+            "/api/runtime/channel/status",
+            Some(&owner.id),
+            Some("conv_home"),
+            Some(&home_token),
+            None,
+        )
+        .await;
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_json = response_json(status_resp).await;
+        assert_eq!(status_json["data"]["conversation_id"], "conv_home");
+        assert_eq!(status_json["data"]["home_conversation_id"], "conv_home");
+        assert_eq!(status_json["data"]["is_handed_off"], false);
+        assert_eq!(status_json["data"]["platform"], "weixin");
+
+        // 3. Cross-owner conversation handoff MUST be rejected with 409 CROSS_ACCOUNT_REFERENCE
+        let cross_resp = call_runtime_route(
+            state.clone(),
+            "POST",
+            "/api/runtime/channel/handoff",
+            Some(&owner.id),
+            Some("conv_home"),
+            Some(&home_token),
+            Some(r#"{"to":"conv_foreign","idle_return_secs":300}"#.into()),
+        )
+        .await;
+        assert_eq!(cross_resp.status(), StatusCode::CONFLICT);
+        let cross_json = response_json(cross_resp).await;
+        assert_eq!(cross_json["code"], "CROSS_ACCOUNT_REFERENCE");
+
+        // 4. Negative idle_return_secs -> 400 BadRequest
+        let neg_resp = call_runtime_route(
+            state.clone(),
+            "POST",
+            "/api/runtime/channel/handoff",
+            Some(&owner.id),
+            Some("conv_home"),
+            Some(&home_token),
+            Some(r#"{"to":"conv_spec","idle_return_secs":-5}"#.into()),
+        )
+        .await;
+        assert_eq!(neg_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 5. Missing target conversation -> 404 NotFound
+        let missing_resp = call_runtime_route(
+            state.clone(),
+            "POST",
+            "/api/runtime/channel/handoff",
+            Some(&owner.id),
+            Some("conv_home"),
+            Some(&home_token),
+            Some(r#"{"to":"conv_missing"}"#.into()),
+        )
+        .await;
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+        // 6. Valid handoff from home -> specialist
+        let handoff_resp = call_runtime_route(
+            state.clone(),
+            "POST",
+            "/api/runtime/channel/handoff",
+            Some(&owner.id),
+            Some("conv_home"),
+            Some(&home_token),
+            Some(r#"{"to":"conv_spec","idle_return_secs":900}"#.into()),
+        )
+        .await;
+        assert_eq!(handoff_resp.status(), StatusCode::OK);
+        let handoff_json = response_json(handoff_resp).await;
+        assert_eq!(handoff_json["data"]["conversation_id"], "conv_spec");
+        assert_eq!(handoff_json["data"]["home_conversation_id"], "conv_home");
+        assert_eq!(handoff_json["data"]["idle_return_secs"], 900);
+        assert_eq!(handoff_json["data"]["is_handed_off"], true);
+        assert!(handoff_json["data"]["handoff_updated_at"].is_i64());
+
+        // 7. Specialist calls status -> sees is_handed_off = true
+        let spec_status = call_runtime_route(
+            state.clone(),
+            "GET",
+            "/api/runtime/channel/status",
+            Some(&owner.id),
+            Some("conv_spec"),
+            Some(&spec_token),
+            None,
+        )
+        .await;
+        assert_eq!(spec_status.status(), StatusCode::OK);
+        let spec_status_json = response_json(spec_status).await;
+        assert_eq!(spec_status_json["data"]["conversation_id"], "conv_spec");
+        assert_eq!(spec_status_json["data"]["is_handed_off"], true);
+
+        // 8. Specialist calls return (empty body accepted!) -> restored to home
+        let ret_resp = call_runtime_route(
+            state.clone(),
+            "POST",
+            "/api/runtime/channel/return",
+            Some(&owner.id),
+            Some("conv_spec"),
+            Some(&spec_token),
+            None,
+        )
+        .await;
+        assert_eq!(ret_resp.status(), StatusCode::OK);
+        let ret_json = response_json(ret_resp).await;
+        assert_eq!(ret_json["data"]["conversation_id"], "conv_home");
+        assert_eq!(ret_json["data"]["home_conversation_id"], "conv_home");
+        assert!(ret_json["data"]["idle_return_secs"].is_null());
+        assert_eq!(ret_json["data"]["is_handed_off"], false);
+    }
+
+    #[tokio::test]
+    async fn runtime_handoff_prefers_session_matching_caller_conversation_id() {
+        let (state, pool, _sent, _tmp) = build_test_router_state_with_pool().await;
+        let owner = state.user_repo.create_user("owner_multi", "hash_m").await.unwrap();
+        seed_test_conversation(&pool, &owner.id, "conv_home_wx").await;
+        seed_test_conversation(&pool, &owner.id, "conv_home_tg").await;
+        seed_test_conversation(&pool, &owner.id, "conv_spec").await;
+
+        state
+            .repo
+            .create_user(
+                &owner.id,
+                &aionui_db::models::AssistantUserRow {
+                    id: "au_wx".into(),
+                    owner_user_id: owner.id.clone(),
+                    platform_user_id: "wx_1".into(),
+                    platform_type: "weixin".into(),
+                    display_name: None,
+                    authorized_at: 100,
+                    last_active: None,
+                    session_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .repo
+            .create_user(
+                &owner.id,
+                &aionui_db::models::AssistantUserRow {
+                    id: "au_tg".into(),
+                    owner_user_id: owner.id.clone(),
+                    platform_user_id: "tg_1".into(),
+                    platform_type: "telegram".into(),
+                    display_name: None,
+                    authorized_at: 100,
+                    last_active: None,
+                    session_id: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        state
+            .repo
+            .get_or_create_session(
+                &owner.id,
+                "au_wx",
+                "wx_chat",
+                &aionui_db::models::AssistantSessionRow {
+                    id: "sess_wx".into(),
+                    user_id: "au_wx".into(),
+                    agent_type: "acp".into(),
+                    conversation_id: Some("conv_home_wx".into()),
+                    workspace: None,
+                    chat_id: Some("wx_chat".into()),
+                    created_at: 100,
+                    last_activity: 100,
+                    home_conversation_id: Some("conv_home_wx".into()),
+                    idle_return_secs: None,
+                    handoff_updated_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .repo
+            .get_or_create_session(
+                &owner.id,
+                "au_tg",
+                "tg_chat",
+                &aionui_db::models::AssistantSessionRow {
+                    id: "sess_tg".into(),
+                    user_id: "au_tg".into(),
+                    agent_type: "acp".into(),
+                    conversation_id: Some("conv_home_tg".into()),
+                    workspace: None,
+                    chat_id: Some("tg_chat".into()),
+                    created_at: 100,
+                    last_activity: 9999, // newer than wx!
+                    home_conversation_id: Some("conv_home_tg".into()),
+                    idle_return_secs: None,
+                    handoff_updated_at: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let wx_token = state
+            .runtime_token_service
+            .issue(
+                &owner.id,
+                "conv_home_wx",
+                TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
+                [RuntimeTokenScope::ConversationHelper],
+            )
+            .token;
+
+        // Even though Telegram has newer last_activity, calling from conv_home_wx
+        // MUST hand off the WeChat session, not Telegram!
+        let resp = call_runtime_route(
+            state.clone(),
+            "POST",
+            "/api/runtime/channel/handoff",
+            Some(&owner.id),
+            Some("conv_home_wx"),
+            Some(&wx_token),
+            Some(r#"{"to":"conv_spec"}"#.into()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = response_json(resp).await;
+        assert_eq!(body["data"]["session_id"], "sess_wx");
+        assert_eq!(body["data"]["platform"], "weixin");
+        assert_eq!(body["data"]["conversation_id"], "conv_spec");
+        assert_eq!(body["data"]["home_conversation_id"], "conv_home_wx");
+
+        // Telegram session must remain untouched.
+        let tg = state.repo.get_session(&owner.id, "sess_tg").await.unwrap().unwrap();
+        assert_eq!(tg.conversation_id.as_deref(), Some("conv_home_tg"));
+    }
+
+    #[tokio::test]
+    async fn user_authenticated_channel_handoff_status_and_return_routes_work() {
+        use tower::ServiceExt;
+
+        let (state, pool, _sent, _tmp) = build_test_router_state_with_pool().await;
+        let owner = state.user_repo.create_user("owner_web", "hash_w").await.unwrap();
+        seed_test_conversation(&pool, &owner.id, "conv_home").await;
+        seed_test_conversation(&pool, &owner.id, "conv_spec").await;
+
+        state
+            .repo
+            .create_user(
+                &owner.id,
+                &aionui_db::models::AssistantUserRow {
+                    id: "au_web".into(),
+                    owner_user_id: owner.id.clone(),
+                    platform_user_id: "wx_web".into(),
+                    platform_type: "weixin".into(),
+                    display_name: None,
+                    authorized_at: 100,
+                    last_active: None,
+                    session_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .repo
+            .get_or_create_session(
+                &owner.id,
+                "au_web",
+                "web_chat",
+                &aionui_db::models::AssistantSessionRow {
+                    id: "sess_web".into(),
+                    user_id: "au_web".into(),
+                    agent_type: "acp".into(),
+                    conversation_id: Some("conv_home".into()),
+                    workspace: None,
+                    chat_id: Some("web_chat".into()),
+                    created_at: 100,
+                    last_activity: 100,
+                    home_conversation_id: Some("conv_home".into()),
+                    idle_return_secs: None,
+                    handoff_updated_at: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let app = channel_routes(state.clone()).layer(Extension(test_current_user(&owner.id)));
+        let handoff_resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/channel/handoff")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"to":"conv_spec","idle_return_secs":300}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(handoff_resp.status(), StatusCode::OK);
+        let h_json = response_json(handoff_resp).await;
+        assert_eq!(h_json["data"]["is_handed_off"], true);
+        assert_eq!(h_json["data"]["conversation_id"], "conv_spec");
+
+        let app = channel_routes(state.clone()).layer(Extension(test_current_user(&owner.id)));
+        let status_resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/api/channel/status?platform=weixin")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let s_json = response_json(status_resp).await;
+        assert_eq!(s_json["data"]["is_handed_off"], true);
+        assert_eq!(s_json["data"]["idle_return_secs"], 300);
+
+        let app = channel_routes(state).layer(Extension(test_current_user(&owner.id)));
+        let ret_resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/channel/return")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ret_resp.status(), StatusCode::OK);
+        let r_json = response_json(ret_resp).await;
+        assert_eq!(r_json["data"]["is_handed_off"], false);
+        assert_eq!(r_json["data"]["conversation_id"], "conv_home");
+    }
+
+    #[tokio::test]
+    async fn runtime_stale_or_unrelated_caller_cannot_return_or_hijack_active_handoff() {
+        let (state, pool, _sent, _tmp) = build_test_router_state_with_pool().await;
+        let owner = state.user_repo.create_user("owner_p1", "hash_p1").await.unwrap();
+        seed_test_conversation(&pool, &owner.id, "conv_home").await;
+        seed_test_conversation(&pool, &owner.id, "conv_news").await;
+        seed_test_conversation(&pool, &owner.id, "conv_code").await;
+        seed_test_conversation(&pool, &owner.id, "conv_unrelated").await;
+
+        state
+            .repo
+            .create_user(
+                &owner.id,
+                &aionui_db::models::AssistantUserRow {
+                    id: "au_wx".into(),
+                    owner_user_id: owner.id.clone(),
+                    platform_user_id: "wx_p1".into(),
+                    platform_type: "weixin".into(),
+                    display_name: None,
+                    authorized_at: 100,
+                    last_active: None,
+                    session_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .repo
+            .get_or_create_session(
+                &owner.id,
+                "au_wx",
+                "wx_chat",
+                &aionui_db::models::AssistantSessionRow {
+                    id: "sess_wx".into(),
+                    user_id: "au_wx".into(),
+                    agent_type: "acp".into(),
+                    conversation_id: Some("conv_home".into()),
+                    workspace: None,
+                    chat_id: Some("wx_chat".into()),
+                    created_at: 100,
+                    last_activity: 100,
+                    home_conversation_id: Some("conv_home".into()),
+                    idle_return_secs: None,
+                    handoff_updated_at: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let issue = |cid: &str| {
+            state
+                .runtime_token_service
+                .issue(
+                    &owner.id,
+                    cid,
+                    TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
+                    [RuntimeTokenScope::ConversationHelper],
+                )
+                .token
+        };
+        let home_token = issue("conv_home");
+        let news_token = issue("conv_news");
+        let code_token = issue("conv_code");
+        let unrelated_token = issue("conv_unrelated");
+
+        // 1. Router hands off WeChat to conv_news, then user returns home, then Router hands off to conv_code.
+        let r1 = call_runtime_route(
+            state.clone(),
+            "POST",
+            "/api/runtime/channel/handoff",
+            Some(&owner.id),
+            Some("conv_home"),
+            Some(&home_token),
+            Some(r#"{"to":"conv_news","idle_return_secs":300}"#.into()),
+        )
+        .await;
+        assert_eq!(r1.status(), StatusCode::OK);
+
+        state
+            .session_manager
+            .return_to_home(&owner.id, "sess_wx")
+            .await
+            .unwrap();
+
+        let r2 = call_runtime_route(
+            state.clone(),
+            "POST",
+            "/api/runtime/channel/handoff",
+            Some(&owner.id),
+            Some("conv_home"),
+            Some(&home_token),
+            Some(r#"{"to":"conv_code","idle_return_secs":600}"#.into()),
+        )
+        .await;
+        assert_eq!(r2.status(), StatusCode::OK);
+
+        // 2. Stale specialist conv_news finishes later and calls `return` (with or without explicit platform) -> 409 Conflict!
+        for body in [None, Some(r#"{"platform":"weixin"}"#.to_owned())] {
+            let stale_ret = call_runtime_route(
+                state.clone(),
+                "POST",
+                "/api/runtime/channel/return",
+                Some(&owner.id),
+                Some("conv_news"),
+                Some(&news_token),
+                body,
+            )
+            .await;
+            assert_eq!(stale_ret.status(), StatusCode::CONFLICT);
+        }
+
+        // 3. Stale specialist conv_news calling `handoff` -> 409 Conflict!
+        let stale_handoff = call_runtime_route(
+            state.clone(),
+            "POST",
+            "/api/runtime/channel/handoff",
+            Some(&owner.id),
+            Some("conv_news"),
+            Some(&news_token),
+            Some(r#"{"to":"conv_news"}"#.into()),
+        )
+        .await;
+        assert_eq!(stale_handoff.status(), StatusCode::CONFLICT);
+
+        // 4. Unrelated conversation calling `return` or `handoff` -> 409 Conflict!
+        let unrelated_ret = call_runtime_route(
+            state.clone(),
+            "POST",
+            "/api/runtime/channel/return",
+            Some(&owner.id),
+            Some("conv_unrelated"),
+            Some(&unrelated_token),
+            None,
+        )
+        .await;
+        assert_eq!(unrelated_ret.status(), StatusCode::CONFLICT);
+
+        let unrelated_handoff = call_runtime_route(
+            state.clone(),
+            "POST",
+            "/api/runtime/channel/handoff",
+            Some(&owner.id),
+            Some("conv_unrelated"),
+            Some(&unrelated_token),
+            Some(r#"{"to":"conv_unrelated"}"#.into()),
+        )
+        .await;
+        assert_eq!(unrelated_handoff.status(), StatusCode::CONFLICT);
+
+        // Active handoff to conv_code MUST remain completely intact!
+        let sess = state.repo.get_session(&owner.id, "sess_wx").await.unwrap().unwrap();
+        assert_eq!(sess.conversation_id.as_deref(), Some("conv_code"));
+        assert_eq!(sess.home_conversation_id.as_deref(), Some("conv_home"));
+
+        // 5. Read-only `status` from an unrelated caller still works without mutating.
+        let unrelated_status = call_runtime_route(
+            state.clone(),
+            "GET",
+            "/api/runtime/channel/status",
+            Some(&owner.id),
+            Some("conv_unrelated"),
+            Some(&unrelated_token),
+            None,
+        )
+        .await;
+        assert_eq!(unrelated_status.status(), StatusCode::OK);
+        let st_json = response_json(unrelated_status).await;
+        assert_eq!(st_json["data"]["conversation_id"], "conv_code");
+
+        // 6. Active specialist conv_code CAN cleanly return the session to conv_home.
+        let valid_ret = call_runtime_route(
+            state.clone(),
+            "POST",
+            "/api/runtime/channel/return",
+            Some(&owner.id),
+            Some("conv_code"),
+            Some(&code_token),
+            None,
+        )
+        .await;
+        assert_eq!(valid_ret.status(), StatusCode::OK);
+        let vr_json = response_json(valid_ret).await;
+        assert_eq!(vr_json["data"]["conversation_id"], "conv_home");
+        assert_eq!(vr_json["data"]["is_handed_off"], false);
+    }
+
+    #[tokio::test]
+    async fn runtime_stale_wechat_specialist_cannot_terminate_active_telegram_handoff() {
+        let (state, pool, _sent, _tmp) = build_test_router_state_with_pool().await;
+        let owner = state.user_repo.create_user("owner_p1_multi", "hash_p1m").await.unwrap();
+        seed_test_conversation(&pool, &owner.id, "conv_home_wx").await;
+        seed_test_conversation(&pool, &owner.id, "conv_home_tg").await;
+        seed_test_conversation(&pool, &owner.id, "conv_news_stale").await;
+        seed_test_conversation(&pool, &owner.id, "conv_ops_active").await;
+
+        for (au_id, plat_uid, plat) in [("au_wx", "wx_u", "weixin"), ("au_tg", "tg_u", "telegram")] {
+            state
+                .repo
+                .create_user(
+                    &owner.id,
+                    &aionui_db::models::AssistantUserRow {
+                        id: au_id.into(),
+                        owner_user_id: owner.id.clone(),
+                        platform_user_id: plat_uid.into(),
+                        platform_type: plat.into(),
+                        display_name: None,
+                        authorized_at: 100,
+                        last_active: None,
+                        session_id: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        // WeChat is already back at home; Telegram is actively handed off to conv_ops_active (newer).
+        state
+            .repo
+            .get_or_create_session(
+                &owner.id,
+                "au_wx",
+                "wx_chat",
+                &aionui_db::models::AssistantSessionRow {
+                    id: "sess_wx".into(),
+                    user_id: "au_wx".into(),
+                    agent_type: "acp".into(),
+                    conversation_id: Some("conv_home_wx".into()),
+                    workspace: None,
+                    chat_id: Some("wx_chat".into()),
+                    created_at: 100,
+                    last_activity: 200,
+                    home_conversation_id: Some("conv_home_wx".into()),
+                    idle_return_secs: None,
+                    handoff_updated_at: Some(150),
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .repo
+            .get_or_create_session(
+                &owner.id,
+                "au_tg",
+                "tg_chat",
+                &aionui_db::models::AssistantSessionRow {
+                    id: "sess_tg".into(),
+                    user_id: "au_tg".into(),
+                    agent_type: "acp".into(),
+                    conversation_id: Some("conv_ops_active".into()),
+                    workspace: None,
+                    chat_id: Some("tg_chat".into()),
+                    created_at: 100,
+                    last_activity: 9999,
+                    home_conversation_id: Some("conv_home_tg".into()),
+                    idle_return_secs: Some(600),
+                    handoff_updated_at: Some(9000),
+                },
+            )
+            .await
+            .unwrap();
+
+        let stale_token = state
+            .runtime_token_service
+            .issue(
+                &owner.id,
+                "conv_news_stale",
+                TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
+                [RuntimeTokenScope::ConversationHelper],
+            )
+            .token;
+
+        let resp = call_runtime_route(
+            state.clone(),
+            "POST",
+            "/api/runtime/channel/return",
+            Some(&owner.id),
+            Some("conv_news_stale"),
+            Some(&stale_token),
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        // Telegram active handoff MUST remain untouched.
+        let tg = state.repo.get_session(&owner.id, "sess_tg").await.unwrap().unwrap();
+        assert_eq!(tg.conversation_id.as_deref(), Some("conv_ops_active"));
+    }
+
+    #[tokio::test]
+    async fn runtime_channel_send_refreshes_last_activity_only_for_bound_conversation() {
+        let (state, pool, _sent, _tmp) = build_test_router_state_with_pool().await;
+        let owner = state.user_repo.create_user("owner_act", "hash_act").await.unwrap();
+        seed_test_conversation(&pool, &owner.id, "conv_home").await;
+        seed_test_conversation(&pool, &owner.id, "conv_spec").await;
+        seed_test_conversation(&pool, &owner.id, "conv_cron").await;
+
+        state
+            .manager
+            .enable_plugin(
+                &owner.id,
+                "weixin",
+                &serde_json::json!({ "credentials": { "botToken": "t", "accountId": "a" } }),
+                state.plugin_factory.as_ref(),
+            )
+            .await
+            .unwrap();
+
+        state
+            .repo
+            .create_user(
+                &owner.id,
+                &aionui_db::models::AssistantUserRow {
+                    id: "au_wx".into(),
+                    owner_user_id: owner.id.clone(),
+                    platform_user_id: "wx_act".into(),
+                    platform_type: "weixin".into(),
+                    display_name: None,
+                    authorized_at: 100,
+                    last_active: None,
+                    session_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .repo
+            .get_or_create_session(
+                &owner.id,
+                "au_wx",
+                "chat_act@im.wechat",
+                &aionui_db::models::AssistantSessionRow {
+                    id: "sess_act".into(),
+                    user_id: "au_wx".into(),
+                    agent_type: "acp".into(),
+                    conversation_id: Some("conv_spec".into()),
+                    workspace: None,
+                    chat_id: Some("chat_act@im.wechat".into()),
+                    created_at: 100,
+                    last_activity: 100,
+                    home_conversation_id: Some("conv_home".into()),
+                    idle_return_secs: Some(300),
+                    handoff_updated_at: Some(100),
+                },
+            )
+            .await
+            .unwrap();
+
+        let cron_token = state
+            .runtime_token_service
+            .issue(
+                &owner.id,
+                "conv_cron",
+                TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
+                [RuntimeTokenScope::ConversationHelper],
+            )
+            .token;
+        let spec_token = state
+            .runtime_token_service
+            .issue(
+                &owner.id,
+                "conv_spec",
+                TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
+                [RuntimeTokenScope::ConversationHelper],
+            )
+            .token;
+
+        // 1. Unrelated background/cron conversation sends a WeChat notification -> MUST NOT refresh sess_act.last_activity.
+        let r1 = call_runtime_channel_send(
+            state.clone(),
+            Some(&owner.id),
+            Some("conv_cron"),
+            Some(&cron_token),
+            serde_json::json!({
+                "platform": "weixin",
+                "to": "current",
+                "chat_id": "chat_act@im.wechat",
+                "text": "morning digest"
+            }),
+        )
+        .await;
+        assert_eq!(r1.status(), StatusCode::OK);
+        let s1 = state.repo.get_session(&owner.id, "sess_act").await.unwrap().unwrap();
+        assert_eq!(s1.last_activity, 100);
+
+        // 2. Bound specialist conv_spec sends its reply -> MUST refresh sess_act.last_activity.
+        let r2 = call_runtime_channel_send(
+            state.clone(),
+            Some(&owner.id),
+            Some("conv_spec"),
+            Some(&spec_token),
+            serde_json::json!({
+                "platform": "weixin",
+                "to": "current",
+                "chat_id": "chat_act@im.wechat",
+                "text": "specialist done"
+            }),
+        )
+        .await;
+        assert_eq!(r2.status(), StatusCode::OK);
+        let s2 = state.repo.get_session(&owner.id, "sess_act").await.unwrap().unwrap();
+        assert!(s2.last_activity > 100);
     }
 }

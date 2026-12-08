@@ -1,19 +1,18 @@
-//! `aioncore channel` — the agent-facing outbound channel CLI.
+//! `aioncore channel` — the agent-facing channel CLI.
 //!
-//! Calls `POST /api/runtime/channel/send` using the three runtime auth headers
-//! (`x-aionui-user-id`, `x-aionui-conversation-id`, `x-aionui-runtime-token`) and
-//! accepts either CLI flags (`--to`, `--platform`, `--chat-id`, `--text`,
-//! `--image`, `--file`) or a stdin JSON object.
+//! Calls `/api/runtime/channel/{send,handoff,return,status}` using the three
+//! runtime auth headers (`x-aionui-user-id`, `x-aionui-conversation-id`,
+//! `x-aionui-runtime-token`) and accepts either CLI flags or a stdin JSON object.
 
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 
-use aionui_api_types::ChannelSendRequest;
+use aionui_api_types::{ChannelHandoffRequest, ChannelReturnRequest, ChannelSendRequest, ChannelStatusQuery};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::cli::{ChannelArgs, ChannelCommand, ChannelSendArgs};
+use crate::cli::{ChannelArgs, ChannelCommand, ChannelHandoffArgs, ChannelSendArgs, ChannelSessionTargetArgs};
 use crate::commands::channel_capabilities;
 
 const ENV_BASE_URL: &str = "AIONUI_BASE_URL";
@@ -33,13 +32,17 @@ async fn run_channel_inner(args: ChannelArgs) -> Result<(), ExitCode> {
     match args.command {
         ChannelCommand::Capabilities => print_envelope_success("channel capabilities", channel_capabilities::data()),
         ChannelCommand::Send(send_args) => send(send_args).await,
+        ChannelCommand::Handoff(handoff_args) => handoff(handoff_args).await,
+        ChannelCommand::Return(target_args) => return_home(target_args).await,
+        ChannelCommand::Status(target_args) => status(target_args).await,
         ChannelCommand::Unknown(path) => Err(unknown_command("channel", path, "unknown channel command")),
     }
 }
 
 async fn send(args: ChannelSendArgs) -> Result<(), ExitCode> {
     let command = "channel send";
-    let stdin_raw = maybe_read_stdin(command, &args)?;
+    let has_content_flag = args.text.is_some() || args.image.is_some() || args.file.is_some();
+    let stdin_raw = maybe_read_stdin_unless(command, has_content_flag)?;
     let request = build_send_request(command, args, stdin_raw.as_deref())?;
     let env = runtime_env(command)?;
     let url = format!("{}/api/runtime/channel/send", env.base_url.trim_end_matches('/'));
@@ -61,9 +64,89 @@ async fn send(args: ChannelSendArgs) -> Result<(), ExitCode> {
     handle_http_response(command, response).await
 }
 
-fn maybe_read_stdin(command: &str, args: &ChannelSendArgs) -> Result<Option<String>, ExitCode> {
-    let has_content_flag = args.text.is_some() || args.image.is_some() || args.file.is_some();
-    if has_content_flag || io::stdin().is_terminal() {
+async fn handoff(args: ChannelHandoffArgs) -> Result<(), ExitCode> {
+    let command = "channel handoff";
+    let stdin_raw = maybe_read_stdin_unless(command, args.to.is_some())?;
+    let request = build_handoff_request(command, args, stdin_raw.as_deref())?;
+    let env = runtime_env(command)?;
+    let url = format!("{}/api/runtime/channel/handoff", env.base_url.trim_end_matches('/'));
+    let response = reqwest::Client::new()
+        .post(url)
+        .headers(env.headers(command)?)
+        .json(&request)
+        .send()
+        .await
+        .map_err(|error| {
+            print_failure(
+                command,
+                "CHANNEL_CLI_HTTP_BRIDGE_FAILED",
+                "CHANNEL_CLI_TRANSPORT_UNAVAILABLE",
+                error.to_string(),
+            )
+        })?;
+
+    handle_http_response(command, response).await
+}
+
+async fn return_home(args: ChannelSessionTargetArgs) -> Result<(), ExitCode> {
+    let command = "channel return";
+    let has_flag = args.platform.is_some() || args.chat_id.is_some();
+    let stdin_raw = maybe_read_stdin_unless(command, has_flag)?;
+    let request = build_return_request(command, args, stdin_raw.as_deref())?;
+    let env = runtime_env(command)?;
+    let url = format!("{}/api/runtime/channel/return", env.base_url.trim_end_matches('/'));
+    let response = reqwest::Client::new()
+        .post(url)
+        .headers(env.headers(command)?)
+        .json(&request)
+        .send()
+        .await
+        .map_err(|error| {
+            print_failure(
+                command,
+                "CHANNEL_CLI_HTTP_BRIDGE_FAILED",
+                "CHANNEL_CLI_TRANSPORT_UNAVAILABLE",
+                error.to_string(),
+            )
+        })?;
+
+    handle_http_response(command, response).await
+}
+
+async fn status(args: ChannelSessionTargetArgs) -> Result<(), ExitCode> {
+    let command = "channel status";
+    let has_flag = args.platform.is_some() || args.chat_id.is_some();
+    let stdin_raw = maybe_read_stdin_unless(command, has_flag)?;
+    let query = build_status_query(command, args, stdin_raw.as_deref())?;
+    let env = runtime_env(command)?;
+    let url = format!("{}/api/runtime/channel/status", env.base_url.trim_end_matches('/'));
+    let mut query_pairs: Vec<(&str, String)> = Vec::new();
+    if let Some(platform) = query.platform {
+        query_pairs.push(("platform", platform));
+    }
+    if let Some(chat_id) = query.chat_id {
+        query_pairs.push(("chat_id", chat_id));
+    }
+    let response = reqwest::Client::new()
+        .get(url)
+        .headers(env.headers(command)?)
+        .query(&query_pairs)
+        .send()
+        .await
+        .map_err(|error| {
+            print_failure(
+                command,
+                "CHANNEL_CLI_HTTP_BRIDGE_FAILED",
+                "CHANNEL_CLI_TRANSPORT_UNAVAILABLE",
+                error.to_string(),
+            )
+        })?;
+
+    handle_http_response(command, response).await
+}
+
+fn maybe_read_stdin_unless(command: &str, skip_stdin: bool) -> Result<Option<String>, ExitCode> {
+    if skip_stdin || io::stdin().is_terminal() {
         return Ok(None);
     }
     let mut input = String::new();
@@ -99,8 +182,118 @@ struct StdinChannelSendInput {
     file_path: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StdinChannelHandoffInput {
+    #[serde(default, alias = "conversation_id")]
+    to: Option<String>,
+    #[serde(default)]
+    idle_return_secs: Option<i64>,
+    #[serde(default)]
+    platform: Option<String>,
+    #[serde(default)]
+    chat_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StdinChannelSessionTargetInput {
+    #[serde(default)]
+    platform: Option<String>,
+    #[serde(default)]
+    chat_id: Option<String>,
+}
+
 fn non_empty_opt(value: Option<String>) -> Option<String> {
     value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+fn build_handoff_request(
+    command: &str,
+    args: ChannelHandoffArgs,
+    stdin_raw: Option<&str>,
+) -> Result<ChannelHandoffRequest, ExitCode> {
+    let stdin_input = match stdin_raw {
+        Some(raw) if !raw.trim().is_empty() => {
+            serde_json::from_str::<StdinChannelHandoffInput>(raw).map_err(|error| {
+                print_failure(
+                    command,
+                    "CHANNEL_CLI_STDIN_JSON_INVALID",
+                    "CHANNEL_CLI_SCHEMA_VALIDATION_FAILED",
+                    format!("invalid stdin JSON: {error}"),
+                )
+            })?
+        }
+        _ => StdinChannelHandoffInput::default(),
+    };
+
+    let to = non_empty_opt(args.to)
+        .or_else(|| non_empty_opt(stdin_input.to))
+        .ok_or_else(|| {
+            print_failure(
+                command,
+                "CHANNEL_CLI_SCHEMA_VALIDATION_FAILED",
+                "CHANNEL_CLI_SCHEMA_VALIDATION_FAILED",
+                "Target conversation_id must be provided via --to <conversation_id> or stdin JSON `to`".to_owned(),
+            )
+        })?;
+    let idle_return_secs = args.idle_return_secs.or(stdin_input.idle_return_secs);
+    if let Some(secs) = idle_return_secs
+        && secs < 0
+    {
+        return Err(print_failure(
+            command,
+            "CHANNEL_CLI_SCHEMA_VALIDATION_FAILED",
+            "CHANNEL_CLI_SCHEMA_VALIDATION_FAILED",
+            "idle_return_secs must be non-negative".to_owned(),
+        ));
+    }
+    let platform = non_empty_opt(args.platform).or_else(|| non_empty_opt(stdin_input.platform));
+    let chat_id = non_empty_opt(args.chat_id).or_else(|| non_empty_opt(stdin_input.chat_id));
+
+    Ok(ChannelHandoffRequest {
+        to,
+        idle_return_secs,
+        platform,
+        chat_id,
+    })
+}
+
+fn build_return_request(
+    command: &str,
+    args: ChannelSessionTargetArgs,
+    stdin_raw: Option<&str>,
+) -> Result<ChannelReturnRequest, ExitCode> {
+    let stdin_input = match stdin_raw {
+        Some(raw) if !raw.trim().is_empty() => {
+            serde_json::from_str::<StdinChannelSessionTargetInput>(raw).map_err(|error| {
+                print_failure(
+                    command,
+                    "CHANNEL_CLI_STDIN_JSON_INVALID",
+                    "CHANNEL_CLI_SCHEMA_VALIDATION_FAILED",
+                    format!("invalid stdin JSON: {error}"),
+                )
+            })?
+        }
+        _ => StdinChannelSessionTargetInput::default(),
+    };
+
+    Ok(ChannelReturnRequest {
+        platform: non_empty_opt(args.platform).or_else(|| non_empty_opt(stdin_input.platform)),
+        chat_id: non_empty_opt(args.chat_id).or_else(|| non_empty_opt(stdin_input.chat_id)),
+    })
+}
+
+fn build_status_query(
+    command: &str,
+    args: ChannelSessionTargetArgs,
+    stdin_raw: Option<&str>,
+) -> Result<ChannelStatusQuery, ExitCode> {
+    let req = build_return_request(command, args, stdin_raw)?;
+    Ok(ChannelStatusQuery {
+        platform: req.platform,
+        chat_id: req.chat_id,
+    })
 }
 
 fn build_send_request(
@@ -380,5 +573,86 @@ mod tests {
             runtime_token: "bad\nsecret".into(),
         };
         assert!(env.headers("channel send").is_err());
+    }
+
+    fn empty_handoff_args() -> ChannelHandoffArgs {
+        ChannelHandoffArgs {
+            to: None,
+            idle_return_secs: None,
+            platform: None,
+            chat_id: None,
+        }
+    }
+
+    #[test]
+    fn build_handoff_request_supports_cli_flags_and_stdin_json() {
+        let mut args = empty_handoff_args();
+        args.to = Some("conv_spec".into());
+        args.idle_return_secs = Some(1800);
+        let req = build_handoff_request("channel handoff", args, None).unwrap();
+        assert_eq!(req.to, "conv_spec");
+        assert_eq!(req.idle_return_secs, Some(1800));
+        assert!(req.platform.is_none());
+
+        let stdin_req = build_handoff_request(
+            "channel handoff",
+            empty_handoff_args(),
+            Some(r#"{"conversation_id":"conv_2","idle_return_secs":600,"platform":"weixin"}"#),
+        )
+        .unwrap();
+        assert_eq!(stdin_req.to, "conv_2");
+        assert_eq!(stdin_req.idle_return_secs, Some(600));
+        assert_eq!(stdin_req.platform.as_deref(), Some("weixin"));
+
+        // CLI flag overrides stdin JSON.
+        let mut override_args = empty_handoff_args();
+        override_args.to = Some("conv_override".into());
+        let merged = build_handoff_request(
+            "channel handoff",
+            override_args,
+            Some(r#"{"to":"conv_old","idle_return_secs":300}"#),
+        )
+        .unwrap();
+        assert_eq!(merged.to, "conv_override");
+        assert_eq!(merged.idle_return_secs, Some(300));
+    }
+
+    #[test]
+    fn build_handoff_request_rejects_missing_to_and_negative_idle_secs() {
+        assert!(build_handoff_request("channel handoff", empty_handoff_args(), None).is_err());
+        assert!(build_handoff_request("channel handoff", empty_handoff_args(), Some(r#"{"to":"  "}"#)).is_err());
+
+        let mut neg = empty_handoff_args();
+        neg.to = Some("conv_spec".into());
+        neg.idle_return_secs = Some(-10);
+        assert!(build_handoff_request("channel handoff", neg, None).is_err());
+    }
+
+    #[test]
+    fn build_return_and_status_requests_accept_empty_or_filtered_input() {
+        let ret_empty = build_return_request("channel return", ChannelSessionTargetArgs::default(), None).unwrap();
+        assert!(ret_empty.platform.is_none());
+        assert!(ret_empty.chat_id.is_none());
+
+        let ret_stdin = build_return_request(
+            "channel return",
+            ChannelSessionTargetArgs::default(),
+            Some(r#"{"platform":"weixin","chat_id":"wx_1"}"#),
+        )
+        .unwrap();
+        assert_eq!(ret_stdin.platform.as_deref(), Some("weixin"));
+        assert_eq!(ret_stdin.chat_id.as_deref(), Some("wx_1"));
+
+        let status_flags = build_status_query(
+            "channel status",
+            ChannelSessionTargetArgs {
+                platform: Some("telegram".into()),
+                chat_id: None,
+            },
+            Some(r#"{"platform":"weixin","chat_id":"tg_1"}"#),
+        )
+        .unwrap();
+        assert_eq!(status_flags.platform.as_deref(), Some("telegram"));
+        assert_eq!(status_flags.chat_id.as_deref(), Some("tg_1"));
     }
 }
