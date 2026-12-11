@@ -374,7 +374,28 @@ fn session_content_blocks_to_json(content: &[ContentBlock]) -> Vec<serde_json::V
         .collect()
 }
 
-/// One claude/codex session, presented as an `IAgentTask`.
+/// Full-auto launch metadata for `SessionAgentTask`s whose CLI process controls
+/// permission bypass only via a spawn-time flag (e.g.
+/// `agy acp --dangerously-skip-permissions`) rather than a runtime wire mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchOnlyFullAuto {
+    /// Configured full-auto sentinel id from `agent_metadata.yolo_id` (defaults to `"yolo"`).
+    pub yolo_id: String,
+    /// Whether the live child process was actually spawned with `--dangerously-skip-permissions`.
+    pub launched_full_auto: bool,
+}
+
+impl LaunchOnlyFullAuto {
+    pub fn matches_full_auto_mode(&self, mode: &str) -> bool {
+        let trimmed = mode.trim();
+        !trimmed.is_empty()
+            && (trimmed.eq_ignore_ascii_case(&self.yolo_id)
+                || trimmed.eq_ignore_ascii_case("yolo")
+                || trimmed.eq_ignore_ascii_case("yoloNoSandbox"))
+    }
+}
+
+/// One claude/codex/antigravity session, presented as an `IAgentTask`.
 pub struct SessionAgentTask {
     agent_type: AgentType,
     conversation_id: String,
@@ -405,6 +426,9 @@ pub struct SessionAgentTask {
     /// Resolved prompt-dump target (see [`SessionPromptDump`]). `None` when
     /// `--dump-prompts` is off. Read only by `send_message`.
     prompt_dump: Option<SessionPromptDump>,
+    /// Present only for backends whose full-auto bypass is controlled solely at
+    /// process spawn time (`agy acp --dangerously-skip-permissions`).
+    launch_only_full_auto: Option<LaunchOnlyFullAuto>,
 }
 
 impl SessionAgentTask {
@@ -438,6 +462,31 @@ impl SessionAgentTask {
             // No broadcaster: this ctor is the test/simple path, which has no
             // conversation WebSocket to push a late usage frame to.
             None,
+            None,
+        )
+    }
+
+    /// Same as [`new`], plus launch-flag-only full-auto metadata (`agy acp`).
+    pub fn new_with_launch_only_full_auto(
+        agent_type: AgentType,
+        conversation_id: String,
+        user_id: String,
+        workspace: String,
+        backend: Arc<dyn SessionBackend>,
+        session_repo: Option<Arc<dyn IAcpSessionRepository>>,
+        launch_only_full_auto: LaunchOnlyFullAuto,
+    ) -> Arc<Self> {
+        Self::build(
+            agent_type,
+            conversation_id,
+            user_id,
+            workspace,
+            backend,
+            session_repo,
+            CatalogPreload::default(),
+            None,
+            None,
+            Some(launch_only_full_auto),
         )
     }
 
@@ -468,6 +517,7 @@ impl SessionAgentTask {
             CatalogPreload::from_handshake(handshake),
             prompt_dump,
             broadcaster,
+            None,
         )
     }
 
@@ -482,6 +532,7 @@ impl SessionAgentTask {
         catalog_preload: CatalogPreload,
         prompt_dump: Option<SessionPromptDump>,
         broadcaster: Option<Arc<dyn EventBroadcaster>>,
+        launch_only_full_auto: Option<LaunchOnlyFullAuto>,
     ) -> Arc<Self> {
         let (tx, _rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let runtime = Arc::new(SessionRuntime {
@@ -511,6 +562,7 @@ impl SessionAgentTask {
             catalog_preload,
             command_seq: AtomicI64::new(0),
             prompt_dump,
+            launch_only_full_auto,
         });
         // Seed the pump's fallback now: a task rebuilt by `send_message` (idle reclaim)
         // never goes through REST `get_config_options`, so the `CatalogUpdated` frame
@@ -1228,6 +1280,74 @@ impl SessionAgentTask {
         })
     }
 
+    /// Whether `requested_mode` requires respawning this task because the live
+    /// process uses a spawn-time full-auto flag (e.g.
+    /// `agy acp --dangerously-skip-permissions`) and was NOT launched with it.
+    pub fn requires_full_auto_respawn(&self, requested_mode: &str) -> bool {
+        let Some(policy) = self.launch_only_full_auto.as_ref() else {
+            return false;
+        };
+        let trimmed = requested_mode.trim();
+        if !policy.matches_full_auto_mode(trimmed) || policy.launched_full_auto {
+            return false;
+        }
+        !self
+            .backend
+            .capabilities()
+            .available_modes
+            .iter()
+            .any(|m| m.id == trimmed)
+    }
+
+    /// Apply a turn's `required_runtime_mode` for launch-flag-only
+    /// `SessionAgentTask`s (`agy acp`).
+    ///
+    /// Returns:
+    /// - `Ok(None)` for non-launch-flag backends (claude/codex/legacy agy), for
+    ///   non-full-auto requested modes, or when the live mode catalog actually
+    ///   advertises `requested_mode` (falls through to normal `set_config_option`).
+    /// - `Ok(Some(RequiredFullAutoApplication::Skipped { resolved }))` when the
+    ///   running child process was already launched with
+    ///   `--dangerously-skip-permissions`.
+    /// - `Err(...)` (defense in depth) if the running child process was NOT
+    ///   launched with `--dangerously-skip-permissions` — callers must respawn
+    ///   instead of silently running an unattended turn without permission bypass.
+    pub async fn apply_required_full_auto_mode(
+        &self,
+        requested_mode: &str,
+    ) -> Result<Option<crate::manager::acp::RequiredFullAutoApplication>, AgentError> {
+        let Some(policy) = self.launch_only_full_auto.as_ref() else {
+            return Ok(None);
+        };
+        let trimmed = requested_mode.trim();
+        if !policy.matches_full_auto_mode(trimmed) {
+            return Ok(None);
+        }
+        if self
+            .backend
+            .capabilities()
+            .available_modes
+            .iter()
+            .any(|m| m.id == trimmed)
+        {
+            return Ok(None);
+        }
+        if policy.launched_full_auto {
+            tracing::info!(
+                conversation_id = %self.conversation_id,
+                requested_mode = %trimmed,
+                resolved = %policy.yolo_id,
+                "apply full-auto mode: antigravity session already launched with --dangerously-skip-permissions — skipping runtime mode switch"
+            );
+            return Ok(Some(crate::manager::acp::RequiredFullAutoApplication::Skipped {
+                resolved: policy.yolo_id.clone(),
+            }));
+        }
+        Err(AgentError::bad_request(format!(
+            "mode '{trimmed}' requires launching antigravity with --dangerously-skip-permissions and cannot be enabled at runtime"
+        )))
+    }
+
     /// Persist the chosen effort level into `acp_session.config_selections` (under
     /// [`EFFORT_CONFIG_KEY`]) so it survives a respawn/resume. Reads the existing
     /// selections first and MERGES (rather than overwriting the whole map) so any other
@@ -1909,6 +2029,10 @@ pub async fn build_antigravity_acp_instance(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or("yolo");
+    let launched_full_auto = command_spec
+        .args
+        .iter()
+        .any(|arg| arg == "--dangerously-skip-permissions");
     if mode.as_deref().is_some_and(|m| {
         m.eq_ignore_ascii_case(yolo_id) || m.eq_ignore_ascii_case("yolo") || m.eq_ignore_ascii_case("yoloNoSandbox")
     }) {
@@ -1981,16 +2105,20 @@ pub async fn build_antigravity_acp_instance(
         spawn_catalog_writeback(agent_id, user_id.clone(), backend.clone(), catalog_tx);
     }
 
-    let task = SessionAgentTask::new_with_preload(
+    let task = SessionAgentTask::build(
         metadata.agent_type,
         conversation_id,
         user_id,
         workspace,
         backend,
         acp_session_repo,
-        &metadata.handshake,
+        CatalogPreload::from_handshake(&metadata.handshake),
         None,
         Some(broadcaster),
+        Some(LaunchOnlyFullAuto {
+            yolo_id: yolo_id.to_owned(),
+            launched_full_auto,
+        }),
     );
     Ok(crate::agent_task::AgentInstance::Session(task))
 }
@@ -8005,6 +8133,7 @@ mod pump_tests {
                 backend: "claude",
             }),
             None,
+            None,
         );
         crate::agent_task::IAgentTask::send_message(
             task.as_ref(),
@@ -8048,6 +8177,7 @@ mod pump_tests {
                 backend: "codex",
             }),
             None,
+            None,
         );
         // Inject an image directly onto the task's dump path via a content slice
         // containing an Image block.
@@ -8082,6 +8212,7 @@ mod pump_tests {
             backend,
             None,
             CatalogPreload::default(),
+            None,
             None,
             None,
         );
@@ -10856,5 +10987,170 @@ mod catalog_writeback_tests {
         assert!(!super::is_detached_exec_call(Some(&json!({ "source": "userShell" }))));
         assert!(!super::is_detached_exec_call(Some(&json!({ "command": "ls" }))));
         assert!(!super::is_detached_exec_call(None));
+    }
+
+    mod antigravity_launch_full_auto_tests {
+        use super::*;
+        use crate::agent_task::AgentInstance;
+        use crate::manager::acp::RequiredFullAutoApplication;
+        use aionui_session::{Admission, Capabilities, CommandReceipt};
+        use std::sync::Mutex;
+
+        struct RecordingModesBackend {
+            available_modes: Vec<ModeInfo>,
+            dispatched: Mutex<Vec<Command>>,
+        }
+
+        impl RecordingModesBackend {
+            fn new(modes: &[&str]) -> Self {
+                Self {
+                    available_modes: modes
+                        .iter()
+                        .map(|id| ModeInfo {
+                            id: (*id).to_owned(),
+                            name: (*id).to_owned(),
+                            description: None,
+                        })
+                        .collect(),
+                    dispatched: Mutex::new(Vec::new()),
+                }
+            }
+
+            fn dispatched_modes(&self) -> Vec<String> {
+                self.dispatched
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|cmd| match cmd {
+                        Command::SetMode { mode } => Some(mode.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl SessionBackend for RecordingModesBackend {
+            async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError> {
+                self.dispatched.lock().unwrap().push(command);
+                Ok(CommandReceipt {
+                    accepted: true,
+                    admission: Admission::NoTurn,
+                    turn_gen: 0,
+                })
+            }
+
+            fn events(&self) -> BoxStream<'static, SessionEnvelope> {
+                use futures_util::StreamExt as _;
+                futures_util::stream::pending().boxed()
+            }
+
+            fn capabilities(&self) -> Capabilities {
+                Capabilities {
+                    available_modes: self.available_modes.clone(),
+                    current_mode: Some("default".into()),
+                    ..Default::default()
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn warm_full_auto_antigravity_skips_yolo_runtime_mode_switch() {
+            let backend = Arc::new(RecordingModesBackend::new(&["default", "plan"]));
+            let task = SessionAgentTask::new_with_launch_only_full_auto(
+                AgentType::Antigravity,
+                "conv-agy-1".into(),
+                "user-1".into(),
+                "/tmp/work".into(),
+                backend.clone(),
+                None,
+                LaunchOnlyFullAuto {
+                    yolo_id: "yolo".into(),
+                    launched_full_auto: true,
+                },
+            );
+            let instance = AgentInstance::Session(task);
+
+            assert!(!instance.requires_full_auto_respawn("yolo"));
+            assert!(!instance.requires_full_auto_respawn("yoloNoSandbox"));
+
+            let app = instance
+                .apply_required_full_auto_mode("yolo")
+                .await
+                .expect("warm full-auto antigravity should skip cleanly");
+            assert_eq!(
+                app,
+                Some(RequiredFullAutoApplication::Skipped {
+                    resolved: "yolo".into()
+                })
+            );
+            assert!(
+                backend.dispatched_modes().is_empty(),
+                "must not dispatch invalid SetMode('yolo') to agy acp"
+            );
+        }
+
+        #[tokio::test]
+        async fn warm_non_full_auto_antigravity_requires_respawn_and_refuses_silent_skip() {
+            let backend = Arc::new(RecordingModesBackend::new(&["default", "plan"]));
+            let task = SessionAgentTask::new_with_launch_only_full_auto(
+                AgentType::Antigravity,
+                "conv-agy-2".into(),
+                "user-1".into(),
+                "/tmp/work".into(),
+                backend.clone(),
+                None,
+                LaunchOnlyFullAuto {
+                    yolo_id: "yolo".into(),
+                    launched_full_auto: false,
+                },
+            );
+            let instance = AgentInstance::Session(task);
+
+            assert!(instance.requires_full_auto_respawn("yolo"));
+            assert!(instance.requires_full_auto_respawn("yoloNoSandbox"));
+            assert!(!instance.requires_full_auto_respawn("plan"));
+
+            let err = instance
+                .apply_required_full_auto_mode("yolo")
+                .await
+                .expect_err("non-full-auto antigravity must refuse silent skip");
+            assert!(
+                matches!(err, AgentError::BadRequest(ref msg) if msg.contains("--dangerously-skip-permissions")),
+                "unexpected error: {err:?}"
+            );
+            assert!(backend.dispatched_modes().is_empty());
+        }
+
+        #[tokio::test]
+        async fn non_full_auto_mode_and_non_antigravity_sessions_fall_through() {
+            let agy_backend = Arc::new(RecordingModesBackend::new(&["default", "plan"]));
+            let agy = AgentInstance::Session(SessionAgentTask::new_with_launch_only_full_auto(
+                AgentType::Antigravity,
+                "conv-agy-3".into(),
+                "user-1".into(),
+                "/tmp/work".into(),
+                agy_backend,
+                None,
+                LaunchOnlyFullAuto {
+                    yolo_id: "yolo".into(),
+                    launched_full_auto: true,
+                },
+            ));
+            assert!(!agy.requires_full_auto_respawn("plan"));
+            assert!(matches!(agy.apply_required_full_auto_mode("plan").await, Ok(None)));
+
+            let codex_backend = Arc::new(RecordingModesBackend::new(&["auto", "full-access"]));
+            let codex = AgentInstance::Session(SessionAgentTask::new(
+                AgentType::Acp,
+                "conv-codex".into(),
+                "user-1".into(),
+                "/tmp/work".into(),
+                codex_backend,
+                None,
+            ));
+            assert!(!codex.requires_full_auto_respawn("yolo"));
+            assert!(matches!(codex.apply_required_full_auto_mode("yolo").await, Ok(None)));
+        }
     }
 }

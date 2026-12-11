@@ -9974,4 +9974,379 @@ mod session_mentions_integration {
             );
         }
     }
+
+    /// Fake `SessionBackend` simulating a warm `agy acp` process whose live
+    /// `available_modes` omits `"yolo"` (e.g. `["default", "plan"]`) and whose
+    /// `Command::Send` finishes cleanly via `SessionEvent::TurnResult`.
+    struct FakeAntigravityAcpBackend {
+        session_id: String,
+        available_modes: Vec<aionui_session::ModeInfo>,
+        event_tx: tokio::sync::broadcast::Sender<aionui_session::SessionEnvelope>,
+        dispatched_commands: Mutex<Vec<String>>,
+    }
+
+    impl FakeAntigravityAcpBackend {
+        fn new(session_id: &str, modes: &[&str]) -> Self {
+            let (event_tx, _) = tokio::sync::broadcast::channel(32);
+            Self {
+                session_id: session_id.to_owned(),
+                available_modes: modes
+                    .iter()
+                    .map(|id| aionui_session::ModeInfo {
+                        id: (*id).to_owned(),
+                        name: (*id).to_owned(),
+                        description: None,
+                    })
+                    .collect(),
+                event_tx,
+                dispatched_commands: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn commands(&self) -> Vec<String> {
+            self.dispatched_commands.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl aionui_session::SessionBackend for FakeAntigravityAcpBackend {
+        async fn dispatch(
+            &self,
+            command: aionui_session::Command,
+        ) -> Result<aionui_session::CommandReceipt, aionui_session::BackendError> {
+            match command {
+                aionui_session::Command::Send { .. } => {
+                    self.dispatched_commands.lock().unwrap().push("send".to_owned());
+                    let tx = self.event_tx.clone();
+                    let sid = self.session_id.clone();
+                    tokio::spawn(async move {
+                        let _ = tx.send(aionui_session::SessionEnvelope {
+                            session_id: sid.clone(),
+                            turn_gen: 1,
+                            event: aionui_session::SessionEvent::MessageDelta {
+                                text: "cron done".to_owned(),
+                                item_id: "item-1".to_owned(),
+                            },
+                        });
+                        let _ = tx.send(aionui_session::SessionEnvelope {
+                            session_id: sid,
+                            turn_gen: 1,
+                            event: aionui_session::SessionEvent::TurnResult {
+                                is_error: false,
+                                api_error_status: None,
+                                result_text: "cron done".to_owned(),
+                                epoch: 0,
+                                outcome: aionui_session::TurnOutcome::EndTurn,
+                            },
+                        });
+                    });
+                    Ok(aionui_session::CommandReceipt {
+                        accepted: true,
+                        admission: aionui_session::Admission::Started,
+                        turn_gen: 1,
+                    })
+                }
+                aionui_session::Command::SetMode { mode } => {
+                    self.dispatched_commands
+                        .lock()
+                        .unwrap()
+                        .push(format!("set_mode:{mode}"));
+                    Ok(aionui_session::CommandReceipt {
+                        accepted: true,
+                        admission: aionui_session::Admission::NoTurn,
+                        turn_gen: 0,
+                    })
+                }
+                _ => Ok(aionui_session::CommandReceipt {
+                    accepted: true,
+                    admission: aionui_session::Admission::NoTurn,
+                    turn_gen: 0,
+                }),
+            }
+        }
+
+        fn events(&self) -> futures_util::stream::BoxStream<'static, aionui_session::SessionEnvelope> {
+            use futures_util::StreamExt as _;
+            let rx = self.event_tx.subscribe();
+            futures_util::stream::unfold(rx, |mut rx| async move {
+                match rx.recv().await {
+                    Ok(env) => Some((env, rx)),
+                    Err(_) => None,
+                }
+            })
+            .boxed()
+        }
+
+        fn capabilities(&self) -> aionui_session::Capabilities {
+            aionui_session::Capabilities {
+                available_modes: self.available_modes.clone(),
+                current_mode: Some("default".into()),
+                ..Default::default()
+            }
+        }
+    }
+
+    async fn seed_antigravity_conversation(repo: &Arc<MockRepo>, id: &str, session_mode: &str) -> ConversationRow {
+        let now = aionui_common::now_ms();
+        let row = ConversationRow {
+            id: id.to_owned(),
+            user_id: "user_1".to_owned(),
+            name: "Antigravity Cron".to_owned(),
+            r#type: "antigravity".to_owned(),
+            extra: json!({
+                "backend": "antigravity",
+                "agent_id": "a9f3c21e",
+                "workspace": std::env::temp_dir().to_string_lossy(),
+                "session_mode": session_mode,
+            })
+            .to_string(),
+            model: None,
+            status: Some("finished".to_owned()),
+            source: Some("aionui".to_owned()),
+            channel_chat_id: None,
+            pinned: false,
+            pinned_at: None,
+            created_at: now,
+            updated_at: now,
+            project_id: None,
+            folder_id: None,
+            name_source: None,
+        };
+        repo.create(&row).await.unwrap();
+        row
+    }
+
+    #[tokio::test]
+    async fn cron_warm_full_auto_antigravity_skips_yolo_set_mode_and_succeeds() {
+        let backend = Arc::new(FakeAntigravityAcpBackend::new("conv_agy_warm", &["default", "plan"]));
+        let task = aionui_ai_agent::session_agent::SessionAgentTask::new_with_launch_only_full_auto(
+            AgentType::Antigravity,
+            "conv_agy_warm".to_owned(),
+            "user_1".to_owned(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            backend.clone(),
+            None,
+            aionui_ai_agent::session_agent::LaunchOnlyFullAuto {
+                yolo_id: "yolo".to_owned(),
+                launched_full_auto: true,
+            },
+        );
+        let task_mgr = Arc::new(RebuildingScriptedTaskManager::new(vec![AgentInstance::Session(task)]));
+        let repo = Arc::new(MockRepo::new());
+        let broadcaster = Arc::new(MockBroadcaster::new());
+        let svc = ConversationService::new(
+            std::env::temp_dir(),
+            broadcaster,
+            Arc::new(FixedSkillResolver { names: vec![] }),
+            task_mgr.clone(),
+            repo.clone(),
+            Arc::new(StubAgentMetadataRepo),
+            Arc::new(StubAcpSessionRepo::default()),
+        );
+        let row = seed_antigravity_conversation(&repo, "conv_agy_warm", "yolo").await;
+
+        let outcome = svc
+            .run_agent_turn(ConversationAgentTurnRequest {
+                user_id: "user_1".to_owned(),
+                conversation_id: row.id.clone(),
+                content: "run scheduled digest".to_owned(),
+                files: Vec::new(),
+                inject_skills: Vec::new(),
+                required_runtime_mode: Some("yolo".to_owned()),
+                persist_user_message: true,
+                user_message_hidden: true,
+                on_started: None,
+            })
+            .await
+            .expect("warm full-auto antigravity cron turn must succeed");
+
+        assert_eq!(outcome.status, ConversationAgentTurnStatus::Completed);
+        assert_eq!(outcome.error_message, None);
+        assert_eq!(task_mgr.kill_count(), 0, "already full-auto task must not be killed");
+        assert_eq!(task_mgr.build_count(), 1, "already full-auto task must not respawn");
+        assert_eq!(
+            backend.commands(),
+            vec!["send".to_owned()],
+            "must skip set_config_option('mode', 'yolo') and proceed straight to send"
+        );
+    }
+
+    #[tokio::test]
+    async fn cron_warm_non_full_auto_antigravity_respawns_with_yolo_session_mode() {
+        let warm_non_full_auto_backend =
+            Arc::new(FakeAntigravityAcpBackend::new("conv_agy_respawn", &["default", "plan"]));
+        let warm_non_full_auto_task = aionui_ai_agent::session_agent::SessionAgentTask::new_with_launch_only_full_auto(
+            AgentType::Antigravity,
+            "conv_agy_respawn".to_owned(),
+            "user_1".to_owned(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            warm_non_full_auto_backend.clone(),
+            None,
+            aionui_ai_agent::session_agent::LaunchOnlyFullAuto {
+                yolo_id: "yolo".to_owned(),
+                launched_full_auto: false,
+            },
+        );
+        let respawned_full_auto_backend =
+            Arc::new(FakeAntigravityAcpBackend::new("conv_agy_respawn", &["default", "plan"]));
+        let respawned_full_auto_task = aionui_ai_agent::session_agent::SessionAgentTask::new_with_launch_only_full_auto(
+            AgentType::Antigravity,
+            "conv_agy_respawn".to_owned(),
+            "user_1".to_owned(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            respawned_full_auto_backend.clone(),
+            None,
+            aionui_ai_agent::session_agent::LaunchOnlyFullAuto {
+                yolo_id: "yolo".to_owned(),
+                launched_full_auto: true,
+            },
+        );
+        let task_mgr = Arc::new(RebuildingScriptedTaskManager::new(vec![
+            AgentInstance::Session(warm_non_full_auto_task),
+            AgentInstance::Session(respawned_full_auto_task),
+        ]));
+
+        // Simulate a persisted acp_session whose current_mode_id was "default"
+        // so the test proves the respawn overrides BOTH config.session_mode AND
+        // session_snapshot.current_mode_id (required by initial_mode_from_build_context).
+        let acp_repo = Arc::new(StubAcpSessionRepo::with_session_id("agy-sid-1"));
+        *acp_repo.runtime_state.lock().unwrap() = Some(PersistedSessionState {
+            current_mode_id: Some("default".to_owned()),
+            ..Default::default()
+        });
+
+        let repo = Arc::new(MockRepo::new());
+        let broadcaster = Arc::new(MockBroadcaster::new());
+        let svc = ConversationService::new(
+            std::env::temp_dir(),
+            broadcaster,
+            Arc::new(FixedSkillResolver { names: vec![] }),
+            task_mgr.clone(),
+            repo.clone(),
+            Arc::new(StubAgentMetadataRepo),
+            acp_repo,
+        );
+        let row = seed_antigravity_conversation(&repo, "conv_agy_respawn", "default").await;
+
+        let outcome = svc
+            .run_agent_turn(ConversationAgentTurnRequest {
+                user_id: "user_1".to_owned(),
+                conversation_id: row.id.clone(),
+                content: "run scheduled digest".to_owned(),
+                files: Vec::new(),
+                inject_skills: Vec::new(),
+                required_runtime_mode: Some("yolo".to_owned()),
+                persist_user_message: true,
+                user_message_hidden: true,
+                on_started: None,
+            })
+            .await
+            .expect("non-full-auto antigravity cron turn must respawn and succeed");
+
+        assert_eq!(outcome.status, ConversationAgentTurnStatus::Completed);
+        assert_eq!(outcome.error_message, None);
+        assert_eq!(task_mgr.kill_count(), 1, "warm non-full-auto task must be killed");
+        assert_eq!(task_mgr.build_count(), 2, "must respawn task with full-auto mode");
+        assert!(
+            warm_non_full_auto_backend.commands().is_empty(),
+            "old non-full-auto process must never receive the cron turn"
+        );
+        assert_eq!(
+            respawned_full_auto_backend.commands(),
+            vec!["send".to_owned()],
+            "respawned full-auto process must execute the turn without SetMode('yolo')"
+        );
+
+        let captured = task_mgr.captured_options();
+        assert_eq!(captured.len(), 2);
+        match &captured[1].context.kind {
+            AgentSessionKind::Antigravity(ctx) => {
+                assert_eq!(ctx.config.session_mode.as_deref(), Some("yolo"));
+                assert_eq!(
+                    ctx.session_snapshot
+                        .as_ref()
+                        .and_then(|s| s.current_mode_id.as_ref())
+                        .map(|m| m.as_str()),
+                    Some("yolo"),
+                    "persisted snapshot mode must be overridden to yolo so apply_acp_launch_policy appends --dangerously-skip-permissions"
+                );
+            }
+            other => panic!("expected Antigravity build options, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cron_antigravity_fails_loudly_if_respawn_still_lacks_full_auto() {
+        let first_backend = Arc::new(FakeAntigravityAcpBackend::new("conv_agy_fail", &["default", "plan"]));
+        let first_task = aionui_ai_agent::session_agent::SessionAgentTask::new_with_launch_only_full_auto(
+            AgentType::Antigravity,
+            "conv_agy_fail".to_owned(),
+            "user_1".to_owned(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            first_backend.clone(),
+            None,
+            aionui_ai_agent::session_agent::LaunchOnlyFullAuto {
+                yolo_id: "yolo".to_owned(),
+                launched_full_auto: false,
+            },
+        );
+        let second_backend = Arc::new(FakeAntigravityAcpBackend::new("conv_agy_fail", &["default", "plan"]));
+        let second_task = aionui_ai_agent::session_agent::SessionAgentTask::new_with_launch_only_full_auto(
+            AgentType::Antigravity,
+            "conv_agy_fail".to_owned(),
+            "user_1".to_owned(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            second_backend.clone(),
+            None,
+            aionui_ai_agent::session_agent::LaunchOnlyFullAuto {
+                yolo_id: "yolo".to_owned(),
+                launched_full_auto: false,
+            },
+        );
+        let task_mgr = Arc::new(RebuildingScriptedTaskManager::new(vec![
+            AgentInstance::Session(first_task),
+            AgentInstance::Session(second_task),
+        ]));
+        let repo = Arc::new(MockRepo::new());
+        let broadcaster = Arc::new(MockBroadcaster::new());
+        let svc = ConversationService::new(
+            std::env::temp_dir(),
+            broadcaster,
+            Arc::new(FixedSkillResolver { names: vec![] }),
+            task_mgr.clone(),
+            repo.clone(),
+            Arc::new(StubAgentMetadataRepo),
+            Arc::new(StubAcpSessionRepo::default()),
+        );
+        let row = seed_antigravity_conversation(&repo, "conv_agy_fail", "default").await;
+
+        let outcome = svc
+            .run_agent_turn(ConversationAgentTurnRequest {
+                user_id: "user_1".to_owned(),
+                conversation_id: row.id.clone(),
+                content: "run scheduled digest".to_owned(),
+                files: Vec::new(),
+                inject_skills: Vec::new(),
+                required_runtime_mode: Some("yolo".to_owned()),
+                persist_user_message: true,
+                user_message_hidden: true,
+                on_started: None,
+            })
+            .await
+            .expect("run_agent_turn returns Failed outcome");
+
+        assert_eq!(outcome.status, ConversationAgentTurnStatus::Failed);
+        assert!(
+            outcome
+                .error_message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("--dangerously-skip-permissions")),
+            "expected clear --dangerously-skip-permissions error, got {:?}",
+            outcome.error_message
+        );
+        assert_eq!(task_mgr.kill_count(), 1);
+        assert_eq!(task_mgr.build_count(), 2);
+        assert!(first_backend.commands().is_empty());
+        assert!(second_backend.commands().is_empty());
+    }
 }

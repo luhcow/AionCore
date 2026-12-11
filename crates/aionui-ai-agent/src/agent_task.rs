@@ -464,15 +464,29 @@ impl AgentInstance {
         }
     }
 
+    /// Whether a turn requiring `requested_mode` must respawn this live task
+    /// because its process controls full-auto only via a launch flag (e.g.
+    /// `agy acp --dangerously-skip-permissions`) and was not spawned with it.
+    pub fn requires_full_auto_respawn(&self, requested_mode: &str) -> bool {
+        match self {
+            Self::Session(m) => m.requires_full_auto_respawn(requested_mode),
+            _ => false,
+        }
+    }
+
     /// Apply cron's full-auto required-runtime-mode (a-pure, ELECTRON-3RQ) for
-    /// metadata-bearing ACP agents (Kimi et al.). Returns `Ok(None)` for
-    /// non-ACP variants (claude/codex `Session`, `Aionrs`, `Mock`) — the
-    /// `yolo_id` metadata this resolution needs is only visible on the ACP
-    /// manager, so the caller uses the retained legacy apply path (codex
-    /// ELECTRON-3Q0 catalog alignment + native pass-through) for the rest.
-    pub async fn apply_required_full_auto_mode(&self) -> Result<Option<RequiredFullAutoApplication>, AgentError> {
+    /// metadata-bearing ACP agents (Kimi et al.) and launch-flag-only `Session`
+    /// agents (`agy acp --dangerously-skip-permissions`). Returns `Ok(None)`
+    /// for other variants (claude/codex `Session`, `Aionrs`, `Mock`, or
+    /// non-full-auto modes on `agy acp`) so the caller uses the retained legacy
+    /// apply path (codex ELECTRON-3Q0 catalog alignment + native pass-through).
+    pub async fn apply_required_full_auto_mode(
+        &self,
+        requested_mode: &str,
+    ) -> Result<Option<RequiredFullAutoApplication>, AgentError> {
         match self {
             Self::Acp(m) => Ok(Some(m.apply_required_full_auto_mode().await?)),
+            Self::Session(m) => m.apply_required_full_auto_mode(requested_mode).await,
             _ => Ok(None),
         }
     }
@@ -795,6 +809,7 @@ mod required_full_auto_dispatch_tests {
             conversation_id: "conv-mock".into(),
             event_tx,
         }));
-        assert!(matches!(instance.apply_required_full_auto_mode().await, Ok(None)));
+        assert!(matches!(instance.apply_required_full_auto_mode("yolo").await, Ok(None)));
+        assert!(!instance.requires_full_auto_respawn("yolo"));
     }
 }
