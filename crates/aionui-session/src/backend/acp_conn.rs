@@ -2761,6 +2761,10 @@ impl SessionBackend for AcpSessionBackend {
         }
         caps
     }
+
+    async fn terminate(&self) {
+        self.suspend.terminate().await;
+    }
 }
 
 impl AcpSessionBackend {

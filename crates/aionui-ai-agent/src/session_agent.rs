@@ -1590,31 +1590,43 @@ impl IAgentTask for SessionAgentTask {
 
 impl SessionAgentTask {
     /// Awaitable force-kill (aligns with `AcpAgentManager::kill_and_wait`): the
-    /// awaitable teardown entry the `UserCancel` watchdog uses. For a
-    /// `UserCancelTimeout` kill it emits the clean `Finish` synchronously FIRST
-    /// (so the gate recovers before the returned future is even polled), then
-    /// returns a future that awaits the backend's real process teardown. Any
-    /// other reason keeps the pre-existing Drop-driven semantics (nothing to
-    /// await). The strict order — clean converge, THEN terminate — is what keeps
-    /// the kill from surfacing as a crash (see `SuspendController::terminate`).
+    /// awaitable teardown entry the `UserCancel` watchdog and capability-driven
+    /// respawns use. For `UserCancelTimeout` / `RuntimeRestart` kills it emits
+    /// the clean `Finish` synchronously FIRST (so the gate recovers before the
+    /// returned future is even polled), then returns a future that awaits the
+    /// backend's real process teardown. For `RuntimeCapabilityChanged` (e.g.
+    /// respawning a warm non-full-auto `agy acp` process with
+    /// `--dangerously-skip-permissions` before a cron turn), it awaits real
+    /// backend termination WITHOUT emitting a spurious `Finish` event so an
+    /// idle respawn does not disturb `BackgroundStreamWatcher`. Any other
+    /// reason keeps the pre-existing Drop-driven semantics (nothing to await).
+    /// The strict order — clean converge, THEN terminate — is what keeps a
+    /// mid-turn kill from surfacing as a crash (see `SuspendController::terminate`).
     pub fn kill_and_wait(
         &self,
         reason: Option<AgentKillReason>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-        if matches!(
-            reason,
-            Some(AgentKillReason::UserCancelTimeout | AgentKillReason::RuntimeRestart)
-        ) {
-            tracing::info!(
-                conversation_id = %self.conversation_id,
-                ?reason,
-                "session kill_and_wait: emitted clean Finish and awaiting backend termination"
-            );
-            self.runtime.emit_finish_once(); // clean converge FIRST (sync)
-            let backend = self.backend.clone();
-            Box::pin(async move { backend.terminate().await }) // then terminate
-        } else {
-            Box::pin(std::future::ready(())) // unchanged (Drop-driven)
+        match reason {
+            Some(AgentKillReason::UserCancelTimeout | AgentKillReason::RuntimeRestart) => {
+                tracing::info!(
+                    conversation_id = %self.conversation_id,
+                    ?reason,
+                    "session kill_and_wait: emitted clean Finish and awaiting backend termination"
+                );
+                self.runtime.emit_finish_once(); // clean converge FIRST (sync)
+                let backend = self.backend.clone();
+                Box::pin(async move { backend.terminate().await }) // then terminate
+            }
+            Some(AgentKillReason::RuntimeCapabilityChanged) => {
+                tracing::info!(
+                    conversation_id = %self.conversation_id,
+                    ?reason,
+                    "session kill_and_wait: awaiting backend termination before capability respawn"
+                );
+                let backend = self.backend.clone();
+                Box::pin(async move { backend.terminate().await })
+            }
+            _ => Box::pin(std::future::ready(())), // unchanged (Drop-driven)
         }
     }
 }

@@ -3387,19 +3387,38 @@ impl MockTaskManager {
 
 struct RebuildingScriptedTaskManager {
     agents: Mutex<VecDeque<AgentInstance>>,
+    active_agent: Mutex<Option<AgentInstance>>,
     build_count: AtomicUsize,
     kill_count: AtomicUsize,
     captured_options: Mutex<Vec<BuildTaskOptions>>,
+    timeline: Arc<Mutex<Vec<String>>>,
+    runtime_tokens: Option<Arc<RuntimeTokenService>>,
 }
 
 impl RebuildingScriptedTaskManager {
     fn new(agents: Vec<AgentInstance>) -> Self {
         Self {
             agents: Mutex::new(agents.into()),
+            active_agent: Mutex::new(None),
             build_count: AtomicUsize::new(0),
             kill_count: AtomicUsize::new(0),
             captured_options: Mutex::new(Vec::new()),
+            timeline: Arc::new(Mutex::new(Vec::new())),
+            runtime_tokens: None,
         }
+    }
+
+    fn with_runtime_tokens(mut self, runtime_tokens: Arc<RuntimeTokenService>) -> Self {
+        self.runtime_tokens = Some(runtime_tokens);
+        self
+    }
+
+    fn timeline_handle(&self) -> Arc<Mutex<Vec<String>>> {
+        Arc::clone(&self.timeline)
+    }
+
+    fn timeline(&self) -> Vec<String> {
+        self.timeline.lock().unwrap().clone()
     }
 
     fn build_count(&self) -> usize {
@@ -3418,7 +3437,7 @@ impl RebuildingScriptedTaskManager {
 #[async_trait::async_trait]
 impl IWorkerTaskManager for RebuildingScriptedTaskManager {
     fn get_task(&self, _conversation_id: &str) -> Option<AgentInstance> {
-        None
+        self.active_agent.lock().unwrap().clone()
     }
 
     async fn get_or_build_task(
@@ -3426,17 +3445,22 @@ impl IWorkerTaskManager for RebuildingScriptedTaskManager {
         _conversation_id: &str,
         options: BuildTaskOptions,
     ) -> Result<AgentInstance, AgentError> {
-        self.build_count.fetch_add(1, Ordering::SeqCst);
+        let idx = self.build_count.fetch_add(1, Ordering::SeqCst);
+        self.timeline.lock().unwrap().push(format!("build:{idx}"));
         self.captured_options.lock().unwrap().push(options);
-        self.agents
+        let next = self
+            .agents
             .lock()
             .unwrap()
             .pop_front()
-            .ok_or_else(|| AgentError::bad_gateway("no scripted agent left"))
+            .ok_or_else(|| AgentError::bad_gateway("no scripted agent left"))?;
+        *self.active_agent.lock().unwrap() = Some(next.clone());
+        Ok(next)
     }
 
     fn kill(&self, _conversation_id: &str, _reason: Option<AgentKillReason>) -> Result<(), AgentError> {
         self.kill_count.fetch_add(1, Ordering::SeqCst);
+        let _ = self.active_agent.lock().unwrap().take();
         Ok(())
     }
 
@@ -3445,8 +3469,16 @@ impl IWorkerTaskManager for RebuildingScriptedTaskManager {
         conversation_id: &str,
         reason: Option<AgentKillReason>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-        let _ = self.kill(conversation_id, reason);
-        Box::pin(std::future::ready(()))
+        self.kill_count.fetch_add(1, Ordering::SeqCst);
+        if let Some(ref tokens) = self.runtime_tokens {
+            tokens.invalidate_conversation_id(conversation_id);
+        }
+        let active = self.active_agent.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(AgentInstance::Session(task)) = active {
+                task.kill_and_wait(reason).await;
+            }
+        })
     }
 
     async fn clear(&self) {}
@@ -9983,10 +10015,16 @@ mod session_mentions_integration {
         available_modes: Vec<aionui_session::ModeInfo>,
         event_tx: tokio::sync::broadcast::Sender<aionui_session::SessionEnvelope>,
         dispatched_commands: Mutex<Vec<String>>,
+        terminated: std::sync::atomic::AtomicBool,
+        timeline: Option<Arc<Mutex<Vec<String>>>>,
     }
 
     impl FakeAntigravityAcpBackend {
         fn new(session_id: &str, modes: &[&str]) -> Self {
+            Self::with_timeline(session_id, modes, None)
+        }
+
+        fn with_timeline(session_id: &str, modes: &[&str], timeline: Option<Arc<Mutex<Vec<String>>>>) -> Self {
             let (event_tx, _) = tokio::sync::broadcast::channel(32);
             Self {
                 session_id: session_id.to_owned(),
@@ -10000,11 +10038,17 @@ mod session_mentions_integration {
                     .collect(),
                 event_tx,
                 dispatched_commands: Mutex::new(Vec::new()),
+                terminated: std::sync::atomic::AtomicBool::new(false),
+                timeline,
             }
         }
 
         fn commands(&self) -> Vec<String> {
             self.dispatched_commands.lock().unwrap().clone()
+        }
+
+        fn was_terminated(&self) -> bool {
+            self.terminated.load(Ordering::SeqCst)
         }
     }
 
@@ -10082,6 +10126,13 @@ mod session_mentions_integration {
                 available_modes: self.available_modes.clone(),
                 current_mode: Some("default".into()),
                 ..Default::default()
+            }
+        }
+
+        async fn terminate(&self) {
+            self.terminated.store(true, Ordering::SeqCst);
+            if let Some(ref tl) = self.timeline {
+                tl.lock().unwrap().push("terminate".to_owned());
             }
         }
     }
@@ -10173,14 +10224,20 @@ mod session_mentions_integration {
 
     #[tokio::test]
     async fn cron_warm_non_full_auto_antigravity_respawns_with_yolo_session_mode() {
-        let warm_non_full_auto_backend =
-            Arc::new(FakeAntigravityAcpBackend::new("conv_agy_respawn", &["default", "plan"]));
+        let runtime_tokens = Arc::new(RuntimeTokenService::new());
+        let task_mgr = Arc::new(RebuildingScriptedTaskManager::new(vec![]).with_runtime_tokens(runtime_tokens.clone()));
+        let shared_timeline = task_mgr.timeline_handle();
+        let warm_non_full_auto_backend_for_order = Arc::new(FakeAntigravityAcpBackend::with_timeline(
+            "conv_agy_respawn",
+            &["default", "plan"],
+            Some(Arc::clone(&shared_timeline)),
+        ));
         let warm_non_full_auto_task = aionui_ai_agent::session_agent::SessionAgentTask::new_with_launch_only_full_auto(
             AgentType::Antigravity,
             "conv_agy_respawn".to_owned(),
             "user_1".to_owned(),
             std::env::temp_dir().to_string_lossy().into_owned(),
-            warm_non_full_auto_backend.clone(),
+            warm_non_full_auto_backend_for_order.clone(),
             None,
             aionui_ai_agent::session_agent::LaunchOnlyFullAuto {
                 yolo_id: "yolo".to_owned(),
@@ -10201,10 +10258,11 @@ mod session_mentions_integration {
                 launched_full_auto: true,
             },
         );
-        let task_mgr = Arc::new(RebuildingScriptedTaskManager::new(vec![
+        *task_mgr.agents.lock().unwrap() = vec![
             AgentInstance::Session(warm_non_full_auto_task),
             AgentInstance::Session(respawned_full_auto_task),
-        ]));
+        ]
+        .into();
 
         // Simulate a persisted acp_session whose current_mode_id was "default"
         // so the test proves the respawn overrides BOTH config.session_mode AND
@@ -10225,7 +10283,8 @@ mod session_mentions_integration {
             repo.clone(),
             Arc::new(StubAgentMetadataRepo),
             acp_repo,
-        );
+        )
+        .with_runtime_token_service(runtime_tokens.clone());
         let row = seed_antigravity_conversation(&repo, "conv_agy_respawn", "default").await;
 
         let outcome = svc
@@ -10245,10 +10304,23 @@ mod session_mentions_integration {
 
         assert_eq!(outcome.status, ConversationAgentTurnStatus::Completed);
         assert_eq!(outcome.error_message, None);
-        assert_eq!(task_mgr.kill_count(), 1, "warm non-full-auto task must be killed");
+        assert_eq!(
+            task_mgr.kill_count(),
+            1,
+            "warm non-full-auto task must be killed once (and stay warm in full-auto afterward)"
+        );
         assert_eq!(task_mgr.build_count(), 2, "must respawn task with full-auto mode");
         assert!(
-            warm_non_full_auto_backend.commands().is_empty(),
+            warm_non_full_auto_backend_for_order.was_terminated(),
+            "old non-full-auto backend must have terminate() awaited before respawn"
+        );
+        assert_eq!(
+            task_mgr.timeline(),
+            vec!["build:0".to_owned(), "terminate".to_owned(), "build:1".to_owned()],
+            "old backend terminate() must strictly complete BEFORE replacement task build:1"
+        );
+        assert!(
+            warm_non_full_auto_backend_for_order.commands().is_empty(),
             "old non-full-auto process must never receive the cron turn"
         );
         assert_eq!(
@@ -10259,6 +10331,26 @@ mod session_mentions_integration {
 
         let captured = task_mgr.captured_options();
         assert_eq!(captured.len(), 2);
+        let tok0 = captured[0]
+            .context
+            .runtime_env
+            .iter()
+            .find(|(k, _)| k == "AIONUI_RUNTIME_TOKEN")
+            .map(|(_, v)| v.as_str());
+        let tok1 = captured[1]
+            .context
+            .runtime_env
+            .iter()
+            .find(|(k, _)| k == "AIONUI_RUNTIME_TOKEN")
+            .map(|(_, v)| v.as_str());
+        assert!(
+            tok1.is_some_and(|v| !v.is_empty()),
+            "respawned build options must carry a freshly minted AIONUI_RUNTIME_TOKEN"
+        );
+        assert_ne!(
+            tok0, tok1,
+            "respawn must re-mint a fresh AIONUI_RUNTIME_TOKEN after kill_and_wait"
+        );
         match &captured[1].context.kind {
             AgentSessionKind::Antigravity(ctx) => {
                 assert_eq!(ctx.config.session_mode.as_deref(), Some("yolo"));

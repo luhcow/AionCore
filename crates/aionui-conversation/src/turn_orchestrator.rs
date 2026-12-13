@@ -173,6 +173,14 @@ impl ConversationTurnOrchestrator {
                         mode,
                         "Warm agent task was not launched in full-auto; respawning with required full-auto mode"
                     );
+                    // Release our handle to the old task BEFORE awaiting
+                    // teardown and spawning the replacement so the old
+                    // `agy acp` process terminates cleanly before the new
+                    // process calls `session/load` on the same session.
+                    // Once respawned, the full-auto task intentionally remains
+                    // warm in full-auto (consistent with cron full-auto
+                    // semantics across other backends).
+                    drop(agent);
                     self.task_manager
                         .kill_and_wait(&input.conv_id, Some(AgentKillReason::RuntimeCapabilityChanged))
                         .await;
