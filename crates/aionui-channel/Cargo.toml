@@ -58,6 +58,7 @@ mime_guess = { workspace = true, optional = true }
 [dev-dependencies]
 aionui-ai-agent = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 wiremock.workspace = true
 tower = { workspace = true, features = ["util"] }
 http-body-util.workspace = true

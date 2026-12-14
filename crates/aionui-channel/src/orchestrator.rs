@@ -370,11 +370,12 @@ async fn handle_dispatched(
         platform,
         plugin_id,
         chat_id,
-    );
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_stream_relay_if_unattached(
+async fn spawn_stream_relay_if_unattached(
     send_result: SendResult,
     session_mgr: &Arc<SessionManager>,
     sender: &Arc<dyn ChannelSender>,
@@ -386,6 +387,40 @@ fn spawn_stream_relay_if_unattached(
     chat_id: &str,
 ) -> Option<tokio::task::JoinHandle<()>> {
     if let Some(rx) = send_result.stream_rx {
+        // Guard against in-flight routing switches: if `/home`, `/return`, an
+        // HTTP handoff/return, or `session.new` changed the session's active
+        // conversation while `send_to_agent_with_files` was in flight, do not
+        // attach a stale relay for the old conversation.
+        match session_mgr.get_session_by_id(owner_user_id, session_id).await {
+            Ok(Some(latest)) => {
+                if latest.conversation_id.as_deref() != Some(send_result.conversation_id.as_str()) {
+                    debug!(
+                        session_id = %session_id,
+                        target_conversation_id = %send_result.conversation_id,
+                        current_conversation_id = ?latest.conversation_id,
+                        "skipping ChannelStreamRelay spawn: session routed away while dispatch was in flight"
+                    );
+                    return None;
+                }
+            }
+            Ok(None) => {
+                debug!(
+                    session_id = %session_id,
+                    conversation_id = %send_result.conversation_id,
+                    "skipping ChannelStreamRelay spawn: session no longer exists"
+                );
+                return None;
+            }
+            Err(e) => {
+                warn!(
+                    session_id = %session_id,
+                    conversation_id = %send_result.conversation_id,
+                    error = %e,
+                    "failed to re-check session binding before spawning ChannelStreamRelay; proceeding"
+                );
+            }
+        }
+
         let Some((guard, cancel_rx)) = claim_relay_slot(&send_result.conversation_id, active_relays) else {
             debug!(
                 conversation_id = %send_result.conversation_id,
@@ -528,11 +563,93 @@ mod tests {
         assert!(!active.contains("conv-panic"));
     }
 
+    async fn wait_until<F>(mut predicate: F, what: &str)
+    where
+        F: FnMut() -> bool,
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !predicate() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn seed_owner_and_conversations(pool: &aionui_db::SqlitePool, username: &str, conv_ids: &[&str]) -> String {
+        let user_repo = aionui_db::SqliteUserRepository::new(pool.clone());
+        let owner = aionui_db::IUserRepository::create_user(&user_repo, username, "h")
+            .await
+            .unwrap();
+        let conv_repo = aionui_db::SqliteConversationRepository::new(pool.clone());
+        for cid in conv_ids {
+            aionui_db::IConversationRepository::create(
+                &conv_repo,
+                &aionui_db::models::ConversationRow {
+                    id: (*cid).to_owned(),
+                    user_id: owner.id.clone(),
+                    name: (*cid).to_owned(),
+                    r#type: "acp".to_owned(),
+                    extra: "{}".to_owned(),
+                    model: None,
+                    status: Some("finished".to_owned()),
+                    source: None,
+                    channel_chat_id: None,
+                    pinned: false,
+                    pinned_at: None,
+                    created_at: 1,
+                    updated_at: 1,
+                    project_id: None,
+                    folder_id: None,
+                    name_source: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        owner.id
+    }
+
     #[tokio::test]
     async fn delivered_midturn_attaches_relay_when_none_active_and_deduplicates_when_active() {
         let db = aionui_db::init_database_memory().await.unwrap();
-        let repo: Arc<dyn aionui_db::IChannelRepository> =
-            Arc::new(aionui_db::SqliteChannelRepository::new(db.pool().clone()));
+        let pool = db.pool().clone();
+        let owner_id = seed_owner_and_conversations(&pool, "u_midturn", &["conv-cron-turn"]).await;
+        let repo: Arc<dyn aionui_db::IChannelRepository> = Arc::new(aionui_db::SqliteChannelRepository::new(pool));
+        repo.create_user(
+            &owner_id,
+            &aionui_db::models::AssistantUserRow {
+                id: "au_mid".into(),
+                owner_user_id: owner_id.clone(),
+                platform_user_id: "wx_mid".into(),
+                platform_type: "weixin".into(),
+                display_name: None,
+                authorized_at: 100,
+                last_active: None,
+                session_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        repo.get_or_create_session(
+            &owner_id,
+            "au_mid",
+            "chat-1",
+            &aionui_db::models::AssistantSessionRow {
+                id: "sess-1".into(),
+                user_id: "au_mid".into(),
+                agent_type: "acp".into(),
+                conversation_id: Some("conv-cron-turn".into()),
+                workspace: None,
+                chat_id: Some("chat-1".into()),
+                created_at: 100,
+                last_activity: 100,
+                home_conversation_id: Some("conv-cron-turn".into()),
+                idle_return_secs: None,
+                handoff_updated_at: None,
+            },
+        )
+        .await
+        .unwrap();
+
         let session_mgr = Arc::new(SessionManager::new(repo));
         let recorder = Arc::new(MessageRecorder::new());
         let sender: Arc<dyn ChannelSender> = recorder.clone();
@@ -552,12 +669,13 @@ mod tests {
             &session_mgr,
             &sender,
             &active_relays,
-            "owner-1",
+            &owner_id,
             "sess-1",
             PluginType::Weixin,
             "weixin",
             "chat-1",
-        );
+        )
+        .await;
         assert!(
             handle.is_some(),
             "mid-turn delivery without active relay must spawn relay"
@@ -574,12 +692,13 @@ mod tests {
             &session_mgr,
             &sender,
             &active_relays,
-            "owner-1",
+            &owner_id,
             "sess-1",
             PluginType::Weixin,
             "weixin",
             "chat-1",
-        );
+        )
+        .await;
         assert!(
             duplicate.is_none(),
             "mid-turn delivery with an already active relay must not spawn a duplicate"
@@ -607,46 +726,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spawn_stream_relay_skips_when_session_routed_away_in_flight() {
+        let db = aionui_db::init_database_memory().await.unwrap();
+        let pool = db.pool().clone();
+        let owner_id = seed_owner_and_conversations(&pool, "u_race", &["conv_home", "conv_spec"]).await;
+        let repo: Arc<dyn aionui_db::IChannelRepository> = Arc::new(aionui_db::SqliteChannelRepository::new(pool));
+        repo.create_user(
+            &owner_id,
+            &aionui_db::models::AssistantUserRow {
+                id: "au_race".into(),
+                owner_user_id: owner_id.clone(),
+                platform_user_id: "wx_race".into(),
+                platform_type: "weixin".into(),
+                display_name: None,
+                authorized_at: 100,
+                last_active: None,
+                session_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        // Session has ALREADY switched back to `conv_home` (e.g. via `/home` or HTTP return)
+        // before an in-flight dispatch to `conv_spec` finishes `send_to_agent_with_files`.
+        repo.get_or_create_session(
+            &owner_id,
+            "au_race",
+            "chat-race",
+            &aionui_db::models::AssistantSessionRow {
+                id: "sess-race".into(),
+                user_id: "au_race".into(),
+                agent_type: "acp".into(),
+                conversation_id: Some("conv_home".into()),
+                workspace: None,
+                chat_id: Some("chat-race".into()),
+                created_at: 100,
+                last_activity: 100,
+                home_conversation_id: Some("conv_home".into()),
+                idle_return_secs: None,
+                handoff_updated_at: Some(150),
+            },
+        )
+        .await
+        .unwrap();
+
+        let session_mgr = Arc::new(SessionManager::new(repo));
+        let recorder = Arc::new(MessageRecorder::new());
+        let sender: Arc<dyn ChannelSender> = recorder.clone();
+        let active_relays = ActiveRelayRegistry::new();
+        let (event_tx, _) = broadcast::channel::<AgentStreamEvent>(16);
+
+        let handle = spawn_stream_relay_if_unattached(
+            SendResult {
+                conversation_id: "conv_spec".into(),
+                stream_rx: Some(event_tx.subscribe()),
+                delivered_midturn: false,
+            },
+            &session_mgr,
+            &sender,
+            &active_relays,
+            &owner_id,
+            "sess-race",
+            PluginType::Weixin,
+            "weixin",
+            "chat-race",
+        )
+        .await;
+
+        assert!(
+            handle.is_none(),
+            "stale relay for old specialist conversation must not be spawned after session routed home"
+        );
+        assert!(!active_relays.contains("conv_spec"));
+        assert!(recorder.take_typing().is_empty());
+        assert!(recorder.take_sends().is_empty());
+    }
+
+    #[tokio::test]
     async fn slash_home_and_return_detach_active_specialist_weixin_relay() {
         let db = aionui_db::init_database_memory().await.unwrap();
         let pool = db.pool().clone();
+        let owner_id = seed_owner_and_conversations(&pool, "u_detach", &["conv_home", "conv_spec"]).await;
+        let owner_id = owner_id.as_str();
         let repo: Arc<dyn aionui_db::IChannelRepository> =
             Arc::new(aionui_db::SqliteChannelRepository::new(pool.clone()));
         let pref_repo: Arc<dyn aionui_db::IClientPreferenceRepository> =
-            Arc::new(aionui_db::SqliteClientPreferenceRepository::new(pool.clone()));
+            Arc::new(aionui_db::SqliteClientPreferenceRepository::new(pool));
         let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(16));
-
-        let user_repo = aionui_db::SqliteUserRepository::new(pool.clone());
-        let owner = aionui_db::IUserRepository::create_user(&user_repo, "u_detach", "h")
-            .await
-            .unwrap();
-        let owner_id = owner.id.as_str();
-        let conv_repo = aionui_db::SqliteConversationRepository::new(pool.clone());
-        for cid in ["conv_home", "conv_spec"] {
-            aionui_db::IConversationRepository::create(
-                &conv_repo,
-                &aionui_db::models::ConversationRow {
-                    id: cid.to_owned(),
-                    user_id: owner_id.to_owned(),
-                    name: cid.to_owned(),
-                    r#type: "acp".to_owned(),
-                    extra: "{}".to_owned(),
-                    model: None,
-                    status: Some("finished".to_owned()),
-                    source: None,
-                    channel_chat_id: None,
-                    pinned: false,
-                    pinned_at: None,
-                    created_at: 1,
-                    updated_at: 1,
-                    project_id: None,
-                    folder_id: None,
-                    name_source: None,
-                },
-            )
-            .await
-            .unwrap();
-        }
         repo.create_user(
             owner_id,
             &aionui_db::models::AssistantUserRow {
@@ -722,7 +887,7 @@ mod tests {
                 content: "Specialist partial text that must not leak".into(),
             }))
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        wait_until(|| recorder.typing_len() >= 1, "initial WeChat send_typing(true)").await;
         assert_eq!(recorder.take_typing(), vec![true]);
         assert!(recorder.take_sends().is_empty());
 
@@ -784,7 +949,7 @@ mod tests {
             output: None,
         }));
         let _ = event_tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }));
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::task::yield_now().await;
 
         assert_eq!(recorder.take_typing(), vec![false]);
         let sends = recorder.take_sends();

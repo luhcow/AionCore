@@ -278,7 +278,24 @@ async fn relay_handles_channel_closed() {
     assert!(edits.last().unwrap().text.as_deref().unwrap().contains("partial"));
 }
 
-#[tokio::test]
+async fn yield_tasks() {
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn wait_until<F>(mut predicate: F, what: &str)
+where
+    F: FnMut() -> bool,
+{
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !predicate() {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn weixin_idle_flush_debounces_pauses_typing_resumes_and_does_not_duplicate() {
     let (event_tx, _) = broadcast::channel::<AgentStreamEvent>(64);
     let recorder = Arc::new(MessageRecorder::new());
@@ -291,25 +308,27 @@ async fn weixin_idle_flush_debounces_pauses_typing_resumes_and_does_not_duplicat
         throttle_ms: 500,
     };
     let relay = ChannelStreamRelay::new(config, recorder.clone())
-        .with_weixin_text_idle_flush_delay(Duration::from_millis(50))
-        .with_weixin_typing_interval(Duration::from_millis(35));
+        .with_weixin_text_idle_flush_delay(Duration::from_millis(2500))
+        .with_weixin_typing_interval(Duration::from_secs(5));
     let rx = event_tx.subscribe();
 
     let handle = tokio::spawn(async move {
         relay.run(rx).await;
     });
 
-    // Wait briefly for initial send_typing(true).
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    // Let the relay start and send initial send_typing(true).
+    yield_tasks().await;
     assert_eq!(recorder.take_typing(), vec![true]);
 
-    // Send two chunks 25ms apart (< 50ms debounce) -> timer resets, neither flushes early.
+    // Send two chunks 1500ms apart (< 2500ms debounce) -> timer resets, neither flushes early.
     event_tx
         .send(AgentStreamEvent::Text(TextEventData {
             content: "Working on it".into(),
         }))
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    yield_tasks().await;
+    tokio::time::advance(Duration::from_millis(1500)).await;
+    yield_tasks().await;
     assert!(recorder.take_sends().is_empty(), "should not flush before debounce");
 
     event_tx
@@ -317,29 +336,33 @@ async fn weixin_idle_flush_debounces_pauses_typing_resumes_and_does_not_duplicat
             content: ", please wait...".into(),
         }))
         .unwrap();
+    yield_tasks().await;
 
-    // 30ms after second chunk (55ms after first) -> debounce was reset so still buffered.
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    // 1500ms after second chunk (3000ms after first) -> debounce was reset so still buffered.
+    tokio::time::advance(Duration::from_millis(1500)).await;
+    yield_tasks().await;
     assert!(
         recorder.take_sends().is_empty(),
         "debounce timer must reset on new text delta"
     );
 
-    // Wait past debounce -> buffered text flushes as a single message and typing pauses.
-    tokio::time::sleep(Duration::from_millis(45)).await;
+    // Advance remaining 1000ms -> buffered text flushes as a single message and typing pauses.
+    tokio::time::advance(Duration::from_millis(1000)).await;
+    yield_tasks().await;
     let flushed = recorder.take_sends();
     assert_eq!(flushed.len(), 1);
     assert_eq!(flushed[0].text.as_deref(), Some("Working on it, please wait..."));
 
     let typing_until_pause = recorder.take_typing();
     assert_eq!(
-        typing_until_pause.last(),
-        Some(&false),
+        typing_until_pause,
+        vec![false],
         "idle flush must send send_typing(false), got: {typing_until_pause:?}"
     );
 
-    // Stay idle for > 2x typing_interval -> periodic typing refresh MUST remain paused.
-    tokio::time::sleep(Duration::from_millis(90)).await;
+    // Stay idle for 15s (3x typing_interval) -> periodic typing refresh MUST remain paused.
+    tokio::time::advance(Duration::from_secs(15)).await;
+    yield_tasks().await;
     assert!(
         recorder.take_typing().is_empty(),
         "periodic typing must stay paused while idle"
@@ -354,7 +377,7 @@ async fn weixin_idle_flush_debounces_pauses_typing_resumes_and_does_not_duplicat
             status: None,
         }))
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(15)).await;
+    yield_tasks().await;
     assert_eq!(
         recorder.take_typing(),
         vec![true],
@@ -379,10 +402,10 @@ async fn weixin_idle_flush_debounces_pauses_typing_resumes_and_does_not_duplicat
     let final_sends = recorder.take_sends();
     assert_eq!(final_sends.len(), 1);
     assert_eq!(final_sends[0].text.as_deref(), Some("All done!"));
-    assert_eq!(recorder.take_typing().last(), Some(&false));
+    assert_eq!(recorder.take_typing(), vec![false]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn weixin_finish_after_idle_flush_does_not_double_send() {
     let (event_tx, _) = broadcast::channel::<AgentStreamEvent>(64);
     let recorder = Arc::new(MessageRecorder::new());
@@ -395,7 +418,7 @@ async fn weixin_finish_after_idle_flush_does_not_double_send() {
         throttle_ms: 500,
     };
     let relay = ChannelStreamRelay::new(config, recorder.clone())
-        .with_weixin_text_idle_flush_delay(Duration::from_millis(30))
+        .with_weixin_text_idle_flush_delay(Duration::from_millis(2500))
         .with_weixin_typing_interval(Duration::from_secs(5));
     let rx = event_tx.subscribe();
 
@@ -408,7 +431,9 @@ async fn weixin_finish_after_idle_flush_does_not_double_send() {
             content: "Single reply".into(),
         }))
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(70)).await;
+    yield_tasks().await;
+    tokio::time::advance(Duration::from_millis(2500)).await;
+    yield_tasks().await;
 
     let flushed = recorder.take_sends();
     assert_eq!(flushed.len(), 1);
@@ -429,7 +454,82 @@ async fn weixin_finish_after_idle_flush_does_not_double_send() {
     assert!(recorder.take_typing().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
+async fn weixin_whitespace_after_idle_flush_and_empty_delta_handling() {
+    let (event_tx, _) = broadcast::channel::<AgentStreamEvent>(64);
+    let recorder = Arc::new(MessageRecorder::new());
+
+    let config = RelayConfig {
+        owner_user_id: "system_default_user".to_owned(),
+        platform: PluginType::Weixin,
+        plugin_id: "weixin".into(),
+        chat_id: "chat_ws".into(),
+        throttle_ms: 500,
+    };
+    let relay = ChannelStreamRelay::new(config, recorder.clone())
+        .with_weixin_text_idle_flush_delay(Duration::from_millis(2500))
+        .with_weixin_typing_interval(Duration::from_secs(5));
+    let rx = event_tx.subscribe();
+
+    let handle = tokio::spawn(async move {
+        relay.run(rx).await;
+    });
+    yield_tasks().await;
+    assert_eq!(recorder.take_typing(), vec![true]);
+
+    // 1. Send real text, advance 2000ms, send an empty chunk `""`, then advance 500ms:
+    //    the empty chunk MUST NOT postpone the 2500ms idle flush timer.
+    event_tx
+        .send(AgentStreamEvent::Text(TextEventData {
+            content: "First part".into(),
+        }))
+        .unwrap();
+    yield_tasks().await;
+    tokio::time::advance(Duration::from_millis(2000)).await;
+    yield_tasks().await;
+
+    event_tx
+        .send(AgentStreamEvent::Text(TextEventData { content: "".into() }))
+        .unwrap();
+    yield_tasks().await;
+
+    tokio::time::advance(Duration::from_millis(500)).await;
+    yield_tasks().await;
+    let flushed = recorder.take_sends();
+    assert_eq!(flushed.len(), 1, "empty delta must not postpone idle flush");
+    assert_eq!(flushed[0].text.as_deref(), Some("First part"));
+    assert_eq!(recorder.take_typing(), vec![false]);
+
+    // 2. While paused idle, send a trailing whitespace-only chunk `"\n"`:
+    //    MUST NOT wake typing back to Active, arm periodic typing, or send an empty message.
+    event_tx
+        .send(AgentStreamEvent::Text(TextEventData { content: "\n".into() }))
+        .unwrap();
+    yield_tasks().await;
+    tokio::time::advance(Duration::from_secs(12)).await;
+    yield_tasks().await;
+    assert!(
+        recorder.take_typing().is_empty(),
+        "whitespace-only chunk after idle flush must not re-enable typing"
+    );
+    assert!(
+        recorder.take_sends().is_empty(),
+        "whitespace-only chunk must not trigger a message send"
+    );
+
+    // 3. Finish cleanly -> no empty message and no redundant typing(false).
+    event_tx
+        .send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("relay should finish cleanly")
+        .unwrap();
+    assert!(recorder.take_sends().is_empty());
+    assert!(recorder.take_typing().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn weixin_cancel_stops_typing_and_suppresses_buffered_and_future_events() {
     let (event_tx, _) = broadcast::channel::<AgentStreamEvent>(64);
     let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -455,7 +555,7 @@ async fn weixin_cancel_stops_typing_and_suppresses_buffered_and_future_events() 
             content: "Buffered specialist draft".into(),
         }))
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    yield_tasks().await;
     assert_eq!(recorder.take_typing(), vec![true]);
     assert!(recorder.take_sends().is_empty());
 
@@ -503,8 +603,7 @@ async fn editable_cancel_exits_without_flushing_final_edit() {
         relay.run_with_cancel(rx, cancel_rx).await;
     });
 
-    tokio::time::sleep(Duration::from_millis(25)).await;
-    // Placeholder sent; drain it.
+    wait_until(|| recorder.sends_len() >= 1, "Thinking placeholder send").await;
     let sends = recorder.take_sends();
     assert_eq!(sends.len(), 1);
 
@@ -519,7 +618,7 @@ async fn editable_cancel_exits_without_flushing_final_edit() {
             content: " chunk 2".into(),
         }))
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    wait_until(|| recorder.edits_len() >= 1, "first throttled edit").await;
     let _ = recorder.take_edits();
 
     cancel_tx.send(true).unwrap();

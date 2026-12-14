@@ -163,6 +163,60 @@ impl ChannelStreamRelay {
         .unwrap_or(false)
     }
 
+    /// Formats and flushes `text_buffer` for WeChat.
+    ///
+    /// Clears `text_buffer` whenever non-whitespace text was present. Skips
+    /// sending if formatting strips all visible text (e.g. HTML-only tags).
+    /// Logs a warning if `send_message` fails and only increments
+    /// `total_sent_len` on `Ok`. Returns `true` if a send was attempted.
+    async fn flush_weixin_buffer(
+        &self,
+        text_buffer: &mut String,
+        is_final: bool,
+        total_sent_len: &mut usize,
+        has_content: &mut bool,
+    ) -> bool {
+        if text_buffer.trim().is_empty() {
+            return false;
+        }
+        let formatted = format_text_for_platform(text_buffer, self.config.platform);
+        let raw_len = text_buffer.len();
+        text_buffer.clear();
+        if formatted.trim().is_empty() {
+            return false;
+        }
+        let msg = if is_final {
+            ChannelMessageService::build_final_message(&formatted)
+        } else {
+            ChannelMessageService::build_streaming_message(&formatted)
+        };
+        match self
+            .sender
+            .send_message(
+                &self.config.owner_user_id,
+                &self.config.plugin_id,
+                &self.config.chat_id,
+                msg,
+            )
+            .await
+        {
+            Ok(_) => {
+                *total_sent_len += raw_len;
+                *has_content = true;
+            }
+            Err(e) => {
+                warn!(
+                    plugin_id = %self.config.plugin_id,
+                    chat_id = %self.config.chat_id,
+                    is_final,
+                    error = %e,
+                    "failed to send WeChat relay message"
+                );
+            }
+        }
+        true
+    }
+
     /// WeChat-specific relay: no edit support; accumulates text and flushes on
     /// tool call, text-idle timeout, finish, or stream close.
     async fn run_weixin(
@@ -209,16 +263,19 @@ impl ChannelStreamRelay {
                 recv_res = rx.recv() => match recv_res {
                     Ok(event) => match ChannelMessageService::process_stream_event(&event) {
                         Some(StreamAction::AppendText(chunk)) => {
-                            if !chunk.is_empty() && typing_state == WeixinTypingState::PausedIdle {
-                                typing_state = if self.send_weixin_typing(typing_timeout, true).await {
-                                    typing_interval.reset();
-                                    WeixinTypingState::Active
-                                } else {
-                                    WeixinTypingState::Disabled
-                                };
+                            if chunk.is_empty() {
+                                continue;
                             }
                             text_buffer.push_str(&chunk);
                             if !text_buffer.trim().is_empty() {
+                                if typing_state == WeixinTypingState::PausedIdle {
+                                    typing_state = if self.send_weixin_typing(typing_timeout, true).await {
+                                        typing_interval.reset();
+                                        WeixinTypingState::Active
+                                    } else {
+                                        WeixinTypingState::Disabled
+                                    };
+                                }
                                 has_content = true;
                                 idle_flush_sleep
                                     .as_mut()
@@ -236,22 +293,8 @@ impl ChannelStreamRelay {
                         }
                         Some(StreamAction::Thinking(_)) => {}
                         Some(StreamAction::ToolCall { .. }) => {
-                            if !text_buffer.trim().is_empty() {
-                                let formatted = format_text_for_platform(&text_buffer, self.config.platform);
-                                let flush_msg = ChannelMessageService::build_streaming_message(&formatted);
-                                let _ = self
-                                    .sender
-                                    .send_message(
-                                        &self.config.owner_user_id,
-                                        &self.config.plugin_id,
-                                        &self.config.chat_id,
-                                        flush_msg,
-                                    )
-                                    .await;
-                                total_sent_len += text_buffer.len();
-                                text_buffer.clear();
-                                has_content = true;
-                            }
+                            self.flush_weixin_buffer(&mut text_buffer, false, &mut total_sent_len, &mut has_content)
+                                .await;
                             idle_flush_armed = false;
                             if typing_state == WeixinTypingState::PausedIdle {
                                 typing_state = if self.send_weixin_typing(typing_timeout, true).await {
@@ -263,22 +306,8 @@ impl ChannelStreamRelay {
                             }
                         }
                         Some(StreamAction::Finish) => {
-                            if !text_buffer.trim().is_empty() {
-                                let formatted = format_text_for_platform(&text_buffer, self.config.platform);
-                                let final_msg = ChannelMessageService::build_final_message(&formatted);
-                                let _ = self
-                                    .sender
-                                    .send_message(
-                                        &self.config.owner_user_id,
-                                        &self.config.plugin_id,
-                                        &self.config.chat_id,
-                                        final_msg,
-                                    )
-                                    .await;
-                                total_sent_len += text_buffer.len();
-                                text_buffer.clear();
-                                has_content = true;
-                            }
+                            self.flush_weixin_buffer(&mut text_buffer, true, &mut total_sent_len, &mut has_content)
+                                .await;
                             info!(
                                 plugin_id = %self.config.plugin_id,
                                 chat_id = %self.config.chat_id,
@@ -302,7 +331,7 @@ impl ChannelStreamRelay {
                                 reply_to_message_id: None,
                                 silent: None,
                             };
-                            let _ = self
+                            if let Err(e) = self
                                 .sender
                                 .send_message(
                                     &self.config.owner_user_id,
@@ -310,28 +339,22 @@ impl ChannelStreamRelay {
                                     &self.config.chat_id,
                                     error_msg,
                                 )
-                                .await;
+                                .await
+                            {
+                                warn!(
+                                    plugin_id = %self.config.plugin_id,
+                                    chat_id = %self.config.chat_id,
+                                    error = %e,
+                                    "failed to send WeChat relay error message"
+                                );
+                            }
                             break;
                         }
                         None => {}
                     },
                     Err(broadcast::error::RecvError::Closed) => {
-                        if !text_buffer.trim().is_empty() {
-                            let formatted = format_text_for_platform(&text_buffer, self.config.platform);
-                            let final_msg = ChannelMessageService::build_final_message(&formatted);
-                            let _ = self
-                                .sender
-                                .send_message(
-                                    &self.config.owner_user_id,
-                                    &self.config.plugin_id,
-                                    &self.config.chat_id,
-                                    final_msg,
-                                )
-                                .await;
-                            total_sent_len += text_buffer.len();
-                            text_buffer.clear();
-                            has_content = true;
-                        }
+                        self.flush_weixin_buffer(&mut text_buffer, true, &mut total_sent_len, &mut has_content)
+                            .await;
                         debug!(
                             plugin_id = %self.config.plugin_id,
                             chat_id = %self.config.chat_id,
@@ -347,25 +370,13 @@ impl ChannelStreamRelay {
                 },
                 _ = &mut idle_flush_sleep, if idle_flush_armed => {
                     idle_flush_armed = false;
-                    if !text_buffer.trim().is_empty() {
-                        let formatted = format_text_for_platform(&text_buffer, self.config.platform);
-                        let flush_msg = ChannelMessageService::build_streaming_message(&formatted);
-                        let _ = self
-                            .sender
-                            .send_message(
-                                &self.config.owner_user_id,
-                                &self.config.plugin_id,
-                                &self.config.chat_id,
-                                flush_msg,
-                            )
-                            .await;
-                        total_sent_len += text_buffer.len();
-                        text_buffer.clear();
-                        has_content = true;
-                        if typing_state == WeixinTypingState::Active {
-                            let _ = self.send_weixin_typing(typing_timeout, false).await;
-                            typing_state = WeixinTypingState::PausedIdle;
-                        }
+                    if self
+                        .flush_weixin_buffer(&mut text_buffer, false, &mut total_sent_len, &mut has_content)
+                        .await
+                        && typing_state == WeixinTypingState::Active
+                    {
+                        let _ = self.send_weixin_typing(typing_timeout, false).await;
+                        typing_state = WeixinTypingState::PausedIdle;
                     }
                 }
                 _ = typing_interval.tick(), if typing_state == WeixinTypingState::Active => {
@@ -591,12 +602,24 @@ impl MessageRecorder {
         std::mem::take(&mut self.sends.lock().unwrap())
     }
 
+    pub fn sends_len(&self) -> usize {
+        self.sends.lock().unwrap().len()
+    }
+
     pub fn take_edits(&self) -> Vec<UnifiedOutgoingMessage> {
         std::mem::take(&mut self.edits.lock().unwrap())
     }
 
+    pub fn edits_len(&self) -> usize {
+        self.edits.lock().unwrap().len()
+    }
+
     pub fn take_typing(&self) -> Vec<bool> {
         std::mem::take(&mut self.typing.lock().unwrap())
+    }
+
+    pub fn typing_len(&self) -> usize {
+        self.typing.lock().unwrap().len()
     }
 }
 
