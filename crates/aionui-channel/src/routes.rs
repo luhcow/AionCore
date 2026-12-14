@@ -26,6 +26,7 @@ use serde::Serialize;
 use crate::channel_settings::ChannelSettingsService;
 use crate::error::ChannelError;
 use crate::manager::{ChannelManager, PluginFactory};
+use crate::orchestrator::ActiveRelayRegistry;
 use crate::pairing::PairingService;
 use crate::session::{SessionManager, is_handed_off};
 use crate::types::{
@@ -52,6 +53,7 @@ pub struct ChannelRouterState {
     pub extension_registry: ExtensionRegistry,
     pub user_repo: Arc<dyn IUserRepository>,
     pub runtime_token_service: Arc<RuntimeTokenService>,
+    pub active_relays: ActiveRelayRegistry,
 }
 
 fn db_error_to_api_error(err: DbError) -> ApiError {
@@ -1155,6 +1157,7 @@ async fn handoff_channel_inner(
         caller_conversation_id.is_some(),
     )
     .await?;
+    let previous_conversation_id = resolved.session.conversation_id.clone();
 
     let effective_idle_return_secs = req.idle_return_secs.or(Some(DEFAULT_HANDOFF_IDLE_RETURN_SECS));
 
@@ -1167,6 +1170,17 @@ async fn handoff_channel_inner(
             effective_idle_return_secs,
         )
         .await?;
+
+    // Detach any active stream relay on the previous conversation when routing
+    // switches away from it, unless the caller itself IS that conversation (an
+    // agent calling `channel handoff` mid-turn still needs its relay to send
+    // its closing reply to the user).
+    if let Some(prev_conv) = previous_conversation_id.as_deref()
+        && updated.conversation_id.as_deref() != Some(prev_conv)
+        && caller_conversation_id != Some(prev_conv)
+    {
+        state.active_relays.detach(prev_conv);
+    }
 
     Ok(build_handoff_status_response(updated, resolved.platform))
 }
@@ -1191,6 +1205,14 @@ async fn return_channel_inner(
         .session_manager
         .return_to_home(owner_user_id, &resolved.session.id)
         .await?;
+
+    // Detach any active stream relay on the previous specialist conversation,
+    // unless that specialist itself invoked `channel return` mid-turn.
+    if let Some(prev_conv) = outcome.previous_conversation_id.as_deref()
+        && caller_conversation_id != Some(prev_conv)
+    {
+        state.active_relays.detach(prev_conv);
+    }
 
     Ok(build_handoff_status_response(outcome.session, resolved.platform))
 }
@@ -1754,6 +1776,7 @@ mod tests {
             extension_registry,
             user_repo,
             runtime_token_service,
+            active_relays: ActiveRelayRegistry::new(),
         };
         (state, pool, sent, tmp)
     }
@@ -3157,5 +3180,107 @@ mod tests {
         assert_eq!(r2.status(), StatusCode::OK);
         let s2 = state.repo.get_session(&owner.id, "sess_act").await.unwrap().unwrap();
         assert!(s2.last_activity > 100);
+    }
+
+    #[tokio::test]
+    async fn handoff_and_return_routes_detach_stale_relays_except_self_caller() {
+        let (state, pool, _sent, _tmp) = build_test_router_state_with_pool().await;
+        let owner = state.user_repo.create_user("relay_owner", "hash").await.unwrap();
+        for cid in ["conv_home", "conv_spec_1", "conv_spec_2"] {
+            seed_test_conversation(&pool, &owner.id, cid).await;
+        }
+        state
+            .repo
+            .create_user(
+                &owner.id,
+                &aionui_db::models::AssistantUserRow {
+                    id: "au_wx_r".into(),
+                    owner_user_id: owner.id.clone(),
+                    platform_user_id: "wx_r".into(),
+                    platform_type: "weixin".into(),
+                    display_name: None,
+                    authorized_at: 100,
+                    last_active: None,
+                    session_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .repo
+            .get_or_create_session(
+                &owner.id,
+                "au_wx_r",
+                "chat_r@im.wechat",
+                &aionui_db::models::AssistantSessionRow {
+                    id: "sess_r".into(),
+                    user_id: "au_wx_r".into(),
+                    agent_type: "acp".into(),
+                    conversation_id: Some("conv_home".into()),
+                    workspace: None,
+                    chat_id: Some("chat_r@im.wechat".into()),
+                    created_at: 100,
+                    last_activity: 100,
+                    home_conversation_id: Some("conv_home".into()),
+                    idle_return_secs: None,
+                    handoff_updated_at: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        // 1. Self-initiated handoff (`conv_home` hands off to `conv_spec_1`) MUST NOT
+        //    detach `conv_home`'s own active relay so its closing message can finish.
+        let (_home_guard, home_cancel_rx) = state.active_relays.try_acquire("conv_home").unwrap();
+        handoff_channel_inner(
+            &state,
+            &owner.id,
+            Some("conv_home"),
+            ChannelHandoffRequest {
+                to: "conv_spec_1".into(),
+                platform: Some("weixin".into()),
+                chat_id: Some("chat_r@im.wechat".into()),
+                idle_return_secs: Some(300),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!*home_cancel_rx.borrow());
+        assert!(state.active_relays.contains("conv_home"));
+        drop(_home_guard);
+
+        // 2. Home assistant switching from `conv_spec_1` to `conv_spec_2` MUST detach `conv_spec_1`.
+        let (_spec1_guard, spec1_cancel_rx) = state.active_relays.try_acquire("conv_spec_1").unwrap();
+        handoff_channel_inner(
+            &state,
+            &owner.id,
+            Some("conv_home"),
+            ChannelHandoffRequest {
+                to: "conv_spec_2".into(),
+                platform: Some("weixin".into()),
+                chat_id: Some("chat_r@im.wechat".into()),
+                idle_return_secs: Some(300),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(*spec1_cancel_rx.borrow());
+        assert!(!state.active_relays.contains("conv_spec_1"));
+
+        // 3. User/admin API return (`caller_conversation_id == None`) MUST detach `conv_spec_2`.
+        let (_spec2_guard, spec2_cancel_rx) = state.active_relays.try_acquire("conv_spec_2").unwrap();
+        return_channel_inner(
+            &state,
+            &owner.id,
+            None,
+            ChannelReturnRequest {
+                platform: Some("weixin".into()),
+                chat_id: Some("chat_r@im.wechat".into()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(*spec2_cancel_rx.borrow());
+        assert!(!state.active_relays.contains("conv_spec_2"));
     }
 }

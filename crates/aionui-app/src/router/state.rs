@@ -871,6 +871,8 @@ pub async fn build_channel_state(
         manager.clone() as Arc<dyn aionui_channel::stream_relay::ChannelSender>,
     );
 
+    let active_relays = orchestrator.active_relays();
+
     let state = ChannelRouterState {
         manager: Arc::clone(&manager),
         pairing_service,
@@ -881,6 +883,7 @@ pub async fn build_channel_state(
         extension_registry,
         user_repo: services.user_repo.clone(),
         runtime_token_service: services.runtime_token_service.clone(),
+        active_relays,
     };
 
     let components = ChannelOrchestratorComponents {
