@@ -1004,6 +1004,10 @@ async fn send_channel_message_runtime(
 // Dynamic channel handoff / return / status handlers
 // ---------------------------------------------------------------------------
 
+/// Default idle auto-return threshold (3 days) applied when `idle_return_secs`
+/// is omitted on `channel handoff`. Passing `0` explicitly disables auto-return.
+const DEFAULT_HANDOFF_IDLE_RETURN_SECS: i64 = 3 * 24 * 60 * 60;
+
 struct ResolvedTargetSession {
     session: aionui_db::models::AssistantSessionRow,
     platform: Option<String>,
@@ -1152,9 +1156,16 @@ async fn handoff_channel_inner(
     )
     .await?;
 
+    let effective_idle_return_secs = req.idle_return_secs.or(Some(DEFAULT_HANDOFF_IDLE_RETURN_SECS));
+
     let updated = state
         .session_manager
-        .handoff_to(owner_user_id, &resolved.session.id, target_conv, req.idle_return_secs)
+        .handoff_to(
+            owner_user_id,
+            &resolved.session.id,
+            target_conv,
+            effective_idle_return_secs,
+        )
         .await?;
 
     Ok(build_handoff_status_response(updated, resolved.platform))
@@ -2621,6 +2632,25 @@ mod tests {
         assert_eq!(body["data"]["platform"], "weixin");
         assert_eq!(body["data"]["conversation_id"], "conv_spec");
         assert_eq!(body["data"]["home_conversation_id"], "conv_home_wx");
+        assert_eq!(
+            body["data"]["idle_return_secs"], DEFAULT_HANDOFF_IDLE_RETURN_SECS,
+            "omitting idle_return_secs must default to 3 days (259200s)"
+        );
+
+        // Explicit idle_return_secs=0 disables idle auto-return.
+        let disable_resp = call_runtime_route(
+            state.clone(),
+            "POST",
+            "/api/runtime/channel/handoff",
+            Some(&owner.id),
+            Some("conv_home_wx"),
+            Some(&wx_token),
+            Some(r#"{"to":"conv_spec","idle_return_secs":0}"#.into()),
+        )
+        .await;
+        assert_eq!(disable_resp.status(), StatusCode::OK);
+        let disable_body = response_json(disable_resp).await;
+        assert!(disable_body["data"]["idle_return_secs"].is_null());
 
         // Telegram session must remain untouched.
         let tg = state.repo.get_session(&owner.id, "sess_tg").await.unwrap().unwrap();

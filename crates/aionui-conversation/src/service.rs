@@ -4841,7 +4841,7 @@ impl ConversationService {
         }
     }
 
-    fn apply_conversation_runtime_context(
+    pub(crate) fn apply_conversation_runtime_context(
         &self,
         build_opts: &mut BuildTaskOptions,
         user_id: &str,

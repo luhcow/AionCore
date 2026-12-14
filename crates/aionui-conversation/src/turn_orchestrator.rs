@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
+use aionui_ai_agent::shared_kernel::ModeId;
 use aionui_ai_agent::types::{BuildTaskOptions, SendMessageData};
 use aionui_ai_agent::{
     AgentError, AgentInstance, AgentSendError, AgentSessionKind, IWorkerTaskManager, RequiredFullAutoApplication,
 };
-use aionui_common::{AgentType, ConversationStatus, ErrorChain, now_ms};
+use aionui_common::{AgentKillReason, AgentType, ConversationStatus, ErrorChain, now_ms};
 use aionui_db::models::ConversationRow;
 use tokio::sync::oneshot;
 use tracing::{debug, error, info, warn};
@@ -25,6 +26,41 @@ fn acp_backend_from_build_options(options: &BuildTaskOptions) -> Option<&str> {
         AgentSessionKind::Acp(ctx) => ctx.config.backend.as_deref(),
         AgentSessionKind::Antigravity(ctx) => ctx.config.backend.as_deref(),
         AgentSessionKind::Aionrs(_) => None,
+    }
+}
+
+fn is_antigravity_build_options(options: &BuildTaskOptions) -> bool {
+    match &options.context.kind {
+        AgentSessionKind::Antigravity(_) => true,
+        AgentSessionKind::Acp(ctx) => ctx.config.backend.as_deref() == Some("antigravity"),
+        AgentSessionKind::Aionrs(_) => false,
+    }
+}
+
+fn is_generic_full_auto_sentinel(mode: &str) -> bool {
+    let trimmed = mode.trim();
+    trimmed.eq_ignore_ascii_case("yolo") || trimmed.eq_ignore_ascii_case("yoloNoSandbox")
+}
+
+/// Seed `mode` into both `config.session_mode` and `session_snapshot.current_mode_id`
+/// so `apply_acp_launch_policy` / `initial_mode_from_build_context` (which prefers
+/// the persisted snapshot over `config.session_mode`) launches the rebuilt process
+/// with `--dangerously-skip-permissions`.
+fn apply_required_mode_override_to_build_options(options: &mut BuildTaskOptions, mode: &str) {
+    match &mut options.context.kind {
+        AgentSessionKind::Acp(ctx) => {
+            ctx.config.session_mode = Some(mode.to_owned());
+            if let Some(snapshot) = ctx.session_snapshot.as_mut() {
+                snapshot.current_mode_id = Some(ModeId::new(mode));
+            }
+        }
+        AgentSessionKind::Antigravity(ctx) => {
+            ctx.config.session_mode = Some(mode.to_owned());
+            if let Some(snapshot) = ctx.session_snapshot.as_mut() {
+                snapshot.current_mode_id = Some(ModeId::new(mode));
+            }
+        }
+        AgentSessionKind::Aionrs(_) => {}
     }
 }
 
@@ -105,11 +141,61 @@ impl ConversationTurnOrchestrator {
             "Agent task build started"
         );
 
-        let agent = match self
+        let mut build_options = input.build_options;
+        let requested_mode = input
+            .required_runtime_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|mode| !mode.is_empty());
+        // For a cold Antigravity build requested in full-auto (`yolo` /
+        // `yoloNoSandbox`), seed the override into `build_options` upfront so
+        // `apply_acp_launch_policy` appends `--dangerously-skip-permissions` on
+        // the first spawn even when `acp_session` persisted `"default"`.
+        if let Some(mode) = requested_mode
+            && is_antigravity_build_options(&build_options)
+            && is_generic_full_auto_sentinel(mode)
+        {
+            apply_required_mode_override_to_build_options(&mut build_options, mode);
+        }
+
+        let agent_result = match self
             .task_manager
-            .get_or_build_task(&input.conv_id, input.build_options)
+            .get_or_build_task(&input.conv_id, build_options.clone())
             .await
         {
+            Ok(agent) => {
+                if let Some(mode) = requested_mode
+                    && agent.requires_full_auto_respawn(mode)
+                {
+                    info!(
+                        conversation_id = %input.conv_id,
+                        turn_id = %input.turn_id,
+                        mode,
+                        "Warm agent task was not launched in full-auto; respawning with required full-auto mode"
+                    );
+                    // Release our handle to the old task BEFORE awaiting
+                    // teardown and spawning the replacement so the old
+                    // `agy acp` process terminates cleanly before the new
+                    // process calls `session/load` on the same session.
+                    // Once respawned, the full-auto task intentionally remains
+                    // warm in full-auto (consistent with cron full-auto
+                    // semantics across other backends).
+                    drop(agent);
+                    self.task_manager
+                        .kill_and_wait(&input.conv_id, Some(AgentKillReason::RuntimeCapabilityChanged))
+                        .await;
+                    apply_required_mode_override_to_build_options(&mut build_options, mode);
+                    self.service
+                        .apply_conversation_runtime_context(&mut build_options, &input.user_id, &input.conv_id);
+                    self.task_manager.get_or_build_task(&input.conv_id, build_options).await
+                } else {
+                    Ok(agent)
+                }
+            }
+            Err(err) => Err(err),
+        };
+
+        let agent = match agent_result {
             Ok(agent) => agent,
             Err(err) => {
                 let top_level_code = agent_error_top_level_code(&err);
@@ -787,7 +873,7 @@ async fn apply_required_runtime_mode(
     // resolve cron's full-auto request to the backend-native YOLO id and apply
     // it look-before-leap. This logic is sunk into aionui-ai-agent because the
     // `yolo_id` it needs is only visible on the ACP manager's metadata.
-    if let Some(app) = agent.apply_required_full_auto_mode().await? {
+    if let Some(app) = agent.apply_required_full_auto_mode(mode).await? {
         return Ok(app);
     }
     // Retained legacy path for non-ACP variants (claude/codex Session, aionrs):

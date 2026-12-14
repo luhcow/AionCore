@@ -49,7 +49,7 @@ pub(crate) fn data() -> Value {
                 "description": "Switch the active channel session's bound conversation to another conversation owned by the current user while preserving home_conversation_id.",
                 "flags": {
                     "--to": "Target conversation ID (required via flag or stdin JSON)",
-                    "--idle-return-secs": "Optional idle auto-return threshold in seconds (0 or omitted disables auto-return)",
+                    "--idle-return-secs": "Optional idle auto-return threshold in seconds (defaults to 259200 = 3 days when omitted; pass 0 to disable auto-return)",
                     "--platform": "Optional channel platform filter (e.g. \"weixin\", \"telegram\")",
                     "--chat-id": "Optional explicit channel chat_id filter"
                 },
@@ -58,7 +58,7 @@ pub(crate) fn data() -> Value {
                     "required": ["to"],
                     "properties": {
                         "to": { "type": "string", "description": "Target conversation ID (alias: conversation_id)" },
-                        "idle_return_secs": { "type": "integer", "minimum": 0 },
+                        "idle_return_secs": { "type": "integer", "minimum": 0, "default": 259200 },
                         "platform": { "type": "string" },
                         "chat_id": { "type": "string" }
                     }

@@ -1,10 +1,10 @@
-//! T2 (spec §10.7, plan §5): `SessionBackend::terminate` force-kill delegation +
-//! isolation. The claude/codex direct-CLI backends override `terminate` to drive
-//! `SuspendController::terminate` (abort reader → group-kill the process tree via
-//! `AgentIo::terminate`); the ACP-backed `AcpSessionBackend` deliberately does NOT
-//! override it, so its default trait `terminate` is a no-op and never tears down
-//! its suspend controller. Each backend is built over a terminate-counting
-//! `AgentIo` so the delegation is observable as an exact call count.
+//! T2 (spec §10.7, plan §5): `SessionBackend::terminate` force-kill delegation.
+//! The claude, codex, and ACP-backed (`agy acp` etc.) session backends all
+//! override `terminate` to drive `SuspendController::terminate` (abort reader →
+//! group-kill the process tree via `AgentIo::terminate`) so capability-driven
+//! respawns and force-kills await real child teardown before spawning a
+//! replacement. Each backend is built over a terminate-counting `AgentIo` so
+//! the delegation is observable as an exact call count.
 
 use std::sync::atomic::Ordering;
 
@@ -42,19 +42,17 @@ async fn codex_terminate_group_kills_via_suspend_once() {
 }
 
 #[tokio::test]
-async fn acp_terminate_is_default_noop_isolation() {
+async fn acp_terminate_group_kills_via_suspend_once() {
     let io = CountingTerminateIo::new();
     let counter = io.terminate_counter();
     let backend = AcpSessionBackend::build_with_io("acp-1", Box::new(io)).await;
 
-    // AcpSessionBackend does NOT override terminate → the default trait no-op runs
-    // and must NOT tear down its suspend controller (zero io.terminate calls).
     backend.terminate().await;
 
     assert_eq!(
         counter.load(Ordering::SeqCst),
-        0,
-        "AcpSessionBackend must not override terminate — isolation regression (spec §10.7)"
+        1,
+        "acp terminate() must delegate to suspend.terminate() → io.terminate() exactly once"
     );
 }
 
