@@ -14,6 +14,10 @@ pub struct ReturnToHomeResult {
     /// `true` if the session was actively handed off to another conversation
     /// before this return call.
     pub was_handed_off: bool,
+    /// The specialist conversation ID the session was routed to prior to
+    /// returning home (present when `was_handed_off` is `true` and the session
+    /// had a bound conversation).
+    pub previous_conversation_id: Option<String>,
 }
 
 /// Returns `true` when the session is currently routed to a conversation
@@ -334,6 +338,11 @@ impl SessionManager {
 
         if let Some(home_id) = existing.home_conversation_id.clone() {
             let was_handed_off = existing.conversation_id.as_deref() != Some(home_id.as_str());
+            let previous_conversation_id = if was_handed_off {
+                existing.conversation_id.clone()
+            } else {
+                None
+            };
             let updated = self
                 .repo
                 .update_session_handoff(
@@ -353,11 +362,13 @@ impl SessionManager {
                 session_id = %updated.id,
                 home_conversation_id = ?updated.home_conversation_id,
                 was_handed_off,
+                previous_conversation_id = ?previous_conversation_id,
                 "channel session returned to home conversation"
             );
             return Ok(ReturnToHomeResult {
                 session: updated,
                 was_handed_off,
+                previous_conversation_id,
             });
         }
 
@@ -366,6 +377,7 @@ impl SessionManager {
         // message creates a fresh home conversation.
         if existing.handoff_updated_at.is_some() {
             let was_handed_off = existing.conversation_id.is_some();
+            let previous_conversation_id = existing.conversation_id.clone();
             let updated = self
                 .repo
                 .update_session_handoff(
@@ -384,11 +396,13 @@ impl SessionManager {
             info!(
                 session_id = %updated.id,
                 was_handed_off,
+                previous_conversation_id = ?previous_conversation_id,
                 "channel session cleared after home conversation deletion"
             );
             return Ok(ReturnToHomeResult {
                 session: updated,
                 was_handed_off,
+                previous_conversation_id,
             });
         }
 
@@ -413,12 +427,14 @@ impl SessionManager {
             return Ok(ReturnToHomeResult {
                 session: updated,
                 was_handed_off: false,
+                previous_conversation_id: None,
             });
         }
 
         Ok(ReturnToHomeResult {
             session: existing,
             was_handed_off: false,
+            previous_conversation_id: None,
         })
     }
 
@@ -1046,6 +1062,7 @@ mod tests {
         let t2 = t1 + 5_000;
         let ret = mgr.return_to_home_at(OWNER_ID, &session.id, t2).await.unwrap();
         assert!(ret.was_handed_off);
+        assert_eq!(ret.previous_conversation_id.as_deref(), Some("conv_spec"));
         assert_eq!(ret.session.conversation_id.as_deref(), Some("conv_home"));
         assert_eq!(ret.session.home_conversation_id.as_deref(), Some("conv_home"));
         assert_eq!(ret.session.idle_return_secs, None);
@@ -1055,6 +1072,7 @@ mod tests {
         // Returning again when already at home is idempotent and reports was_handed_off = false.
         let ret2 = mgr.return_to_home_at(OWNER_ID, &session.id, t2 + 1000).await.unwrap();
         assert!(!ret2.was_handed_off);
+        assert_eq!(ret2.previous_conversation_id, None);
         assert_eq!(ret2.session.conversation_id.as_deref(), Some("conv_home"));
     }
 
@@ -1178,6 +1196,25 @@ mod tests {
 
         let row = repo.sessions.lock().unwrap()[0].clone();
         assert!(is_handed_off(&row));
+
+        // Direct return_to_home_at also reports previous_conversation_id = Some("conv_spec").
+        let ret = mgr
+            .return_to_home_at(OWNER_ID, "deleted-home-1", t0 + 10_000)
+            .await
+            .unwrap();
+        assert!(ret.was_handed_off);
+        assert_eq!(ret.previous_conversation_id.as_deref(), Some("conv_spec"));
+        assert_eq!(ret.session.conversation_id, None);
+        assert!(!is_handed_off(&ret.session));
+
+        // Re-seed deleted-home handed-off state to verify lazy idle auto-return too.
+        {
+            let mut sessions = repo.sessions.lock().unwrap();
+            sessions[0].conversation_id = Some("conv_spec".into());
+            sessions[0].idle_return_secs = Some(60);
+            sessions[0].last_activity = t0;
+            sessions[0].handoff_updated_at = Some(t0);
+        }
 
         // After idle timeout with no active turn claim, lazy auto-return clears conversation_id
         // so the next inbound message creates a fresh home conversation.

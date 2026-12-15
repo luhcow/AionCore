@@ -20,6 +20,13 @@ use crate::types::{
 pub enum MessageResult {
     /// An action response to send/edit on the platform.
     Action(ActionResponse),
+    /// An action response that also requires detaching an active
+    /// `ChannelStreamRelay` for a previous conversation (for example when
+    /// `/home` or `/return` switches away from a handed-off specialist).
+    ActionAndDetach {
+        response: ActionResponse,
+        detach_conversation_id: String,
+    },
     /// Message was dispatched to the AI Agent. The caller should send
     /// a "thinking" placeholder and then relay stream events.
     Dispatched {
@@ -134,10 +141,9 @@ impl ActionExecutor {
         //    Skip when media attachments are present so image/file captions are not dropped.
         let has_attachments = msg.content.attachments.as_ref().is_some_and(|a| !a.is_empty());
         if !has_attachments && is_home_escape_command(&msg.content.text) {
-            let response = self
+            return self
                 .handle_home_escape(owner_user_id, &internal_user_id, chat_id, now)
-                .await?;
-            return Ok(MessageResult::Action(response));
+                .await;
         }
 
         // 4. Text message → lazy idle-return check (before touching last_activity) → AI dispatch
@@ -177,13 +183,15 @@ impl ActionExecutor {
         internal_user_id: &str,
         chat_id: &str,
         now: TimestampMs,
-    ) -> Result<ActionResponse, ChannelError> {
+    ) -> Result<MessageResult, ChannelError> {
         let Some(session) = self
             .session_mgr
             .get_session_by_user_chat(owner_user_id, internal_user_id, chat_id)
             .await?
         else {
-            return Ok(build_plain_action_response("You are already in the home conversation."));
+            return Ok(MessageResult::Action(build_plain_action_response(
+                "You are already in the home conversation.",
+            )));
         };
 
         let outcome = self
@@ -196,7 +204,16 @@ impl ActionExecutor {
         } else {
             "Already connected to the home conversation."
         };
-        Ok(build_plain_action_response(text))
+        let response = build_plain_action_response(text);
+        if outcome.was_handed_off
+            && let Some(detach_conversation_id) = outcome.previous_conversation_id
+        {
+            return Ok(MessageResult::ActionAndDetach {
+                response,
+                detach_conversation_id,
+            });
+        }
+        Ok(MessageResult::Action(response))
     }
 
     /// Handles an unauthorized user: generate pairing code and return
@@ -1473,15 +1490,20 @@ mod tests {
         let _claim = runtime_state.try_claim_turn("conv_spec", "turn_1").unwrap();
         assert!(runtime_state.is_claimed("conv_spec"));
 
-        // `/home` must still immediately restore home_conversation_id.
+        // `/home` must still immediately restore home_conversation_id and request
+        // detaching the old specialist conversation's active stream relay.
         let msg = make_text_message("wx_1", "chat_1", "/home", PluginType::Weixin);
         let result = executor.handle_incoming_message_at(&msg, t0 + 5_000).await.unwrap();
         match result {
-            MessageResult::Action(resp) => {
-                let text = resp.text.unwrap();
+            MessageResult::ActionAndDetach {
+                response,
+                detach_conversation_id,
+            } => {
+                let text = response.text.unwrap();
                 assert!(text.contains("Returned to home conversation"), "got: {text}");
+                assert_eq!(detach_conversation_id, "conv_spec");
             }
-            other => panic!("expected Action response for /home, got {other:?}"),
+            other => panic!("expected ActionAndDetach response for /home, got {other:?}"),
         }
 
         let updated = repo.sessions.lock().unwrap()[0].clone();
@@ -1489,7 +1511,8 @@ mod tests {
         assert_eq!(updated.home_conversation_id.as_deref(), Some("conv_home"));
         assert_eq!(updated.idle_return_secs, None);
 
-        // Sending `/return` when already at home gives a clear already-home confirmation.
+        // Sending `/return` when already at home gives a clear already-home confirmation
+        // without detaching any conversation relay.
         let msg2 = make_text_message("wx_1", "chat_1", "/return", PluginType::Weixin);
         let result2 = executor.handle_incoming_message_at(&msg2, t0 + 6_000).await.unwrap();
         match result2 {
@@ -1523,10 +1546,14 @@ mod tests {
         let msg = make_text_message("wx_1", "chat_1", " /return ", PluginType::Weixin);
         let result = executor.handle_incoming_message_at(&msg, t0 + 1_000).await.unwrap();
         match result {
-            MessageResult::Action(resp) => {
-                assert!(resp.text.unwrap().contains("Returned to home conversation"));
+            MessageResult::ActionAndDetach {
+                response,
+                detach_conversation_id,
+            } => {
+                assert!(response.text.unwrap().contains("Returned to home conversation"));
+                assert_eq!(detach_conversation_id, "conv_spec");
             }
-            other => panic!("expected Action response for /return, got {other:?}"),
+            other => panic!("expected ActionAndDetach response for /return, got {other:?}"),
         }
         assert_eq!(
             repo.sessions.lock().unwrap()[0].conversation_id.as_deref(),

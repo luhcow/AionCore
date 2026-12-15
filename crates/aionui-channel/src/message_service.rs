@@ -382,7 +382,8 @@ pub struct SendResult {
     /// (should not happen in normal flow).
     pub stream_rx: Option<broadcast::Receiver<AgentStreamEvent>>,
     /// `true` when the message was delivered mid-turn into an active turn
-    /// (so an existing stream relay is already forwarding events for it).
+    /// (another relay may already be forwarding events if the turn originated
+    /// from a channel, or no relay may exist yet if started by cron/WebUI/handoff).
     pub delivered_midturn: bool,
 }
 
