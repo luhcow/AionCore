@@ -3263,6 +3263,10 @@ impl SessionBackend for ClaudeSessionBackend {
             // turn state, and we want the answer promptly.
             Command::QuerySessionInfo { kind } => {
                 use std::sync::atomic::Ordering;
+                // F-4: between-turn query → wake a suspended session first.
+                self.suspend
+                    .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
+                    .await?;
                 let (subtype, prefix) = match kind {
                     super::types::SessionInfoKind::ContextUsage => ("get_context_usage", QSI_USAGE_PREFIX),
                     super::types::SessionInfoKind::SessionCost => ("get_session_cost", QSI_COST_PREFIX),
@@ -3331,6 +3335,10 @@ impl SessionBackend for ClaudeSessionBackend {
             // (LIVE-PROBED 2.1.227 — see `write_or_queue_control`); set_model still
             // queues to the next prompt for want of a capture.
             Command::SetMode { mode } => {
+                // F-4: between-turn config write → wake a suspended session first.
+                self.suspend
+                    .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
+                    .await?;
                 // DE-OPTIMISTIC (design §9.10.1 option A / README #10): we write the
                 // set_permission_mode request and STOP — no optimistic ConfigChanged, no
                 // optimistic override write. The confirmation comes from claude's inbound
@@ -3351,6 +3359,12 @@ impl SessionBackend for ClaudeSessionBackend {
                 })
             }
             Command::SetModel { model } => {
+                // F-4: between-turn config write → wake a suspended session first,
+                // strictly BEFORE mutating `desired_model` so a failed wake leaves
+                // the retained model preference unchanged.
+                self.suspend
+                    .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
+                    .await?;
                 // PURELY OPTIMISTIC by wire constraint (design §9.10.1). set_model is
                 // in-band (no respawn), and LIVE-PROBED (2.1.187) claude gives it NO
                 // confirmation channel whatsoever:
@@ -3423,6 +3437,11 @@ impl SessionBackend for ClaudeSessionBackend {
                             "effort level '{value}' is not supported by the current model"
                         )));
                     }
+                    // F-4: between-turn config write → wake a suspended session first
+                    // (after validation so an invalid effort never wakes a Dormant process).
+                    self.suspend
+                        .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
+                        .await?;
                     // `ultracode` is not an `effortLevel` value; it is the dedicated
                     // boolean flag `settings.ultracode` (which the CLI auto-forces to
                     // xhigh). Every other level rides `effortLevel`. LIVE-PROBED 2.1.206
@@ -6756,6 +6775,68 @@ mod tests {
         assert!(
             backend.suspend.is_active().await,
             "process kept resident for the live turn"
+        );
+        drop(backend);
+    }
+
+    /// F-4: between-turn control/query commands (`SetMode`, `SetModel`,
+    /// `SetConfigOption`, `QuerySessionInfo`) must wake an idle-suspended
+    /// Claude backend via `ensure_awake` instead of failing on cleared stdin,
+    /// and a failed `SetModel` wake must not mutate `desired_model`.
+    #[tokio::test]
+    async fn f4_between_turn_config_and_query_commands_wake_suspended_claude() {
+        use crate::testing::FakeSpawner;
+
+        let spawner = Arc::new(FakeSpawner::new());
+        let backend = ClaudeSessionBackend::build_with_io_suspending(
+            "logical-config-wake",
+            Box::new(FakeAgentIo::never_exits(Vec::new())),
+            spawner.clone(),
+            600_000,
+        )
+        .await;
+        assert!(
+            backend
+                .suspend
+                .suspend_if_idle(aionui_common::now_ms() + 1_000_000, false)
+                .await
+        );
+        assert!(!backend.suspend.is_active().await, "now Dormant");
+        assert!(backend.stdin.lock().await.is_none(), "stdin cleared while Dormant");
+
+        for (idx, cmd) in [
+            Command::SetMode { mode: "plan".into() },
+            Command::SetModel {
+                model: "claude-opus-4-6".into(),
+            },
+            Command::SetConfigOption {
+                option_id: "effort".into(),
+                value: "high".into(),
+            },
+            Command::QuerySessionInfo {
+                kind: super::super::types::SessionInfoKind::ContextUsage,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let err = backend
+                .dispatch(cmd)
+                .await
+                .expect_err("FakeSpawner errs after recording wake spawn");
+            assert!(
+                matches!(&err, BackendError::Transport(m) if m.contains("resume-spawn failed")),
+                "command #{idx} must attempt wake instead of failing on closed stdin, got {err:?}"
+            );
+            assert_eq!(spawner.call_count(), idx + 1);
+        }
+        assert!(
+            backend
+                .desired_model
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            "failed SetModel wake must not mutate desired_model"
         );
         drop(backend);
     }

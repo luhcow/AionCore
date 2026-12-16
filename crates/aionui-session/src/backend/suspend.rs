@@ -89,6 +89,7 @@ impl ActivityClock {
         self.last_activity.fetch_max(now_ms, Ordering::SeqCst);
     }
 
+    #[cfg(test)]
     fn store(&self, now_ms: i64) {
         self.last_activity.store(now_ms, Ordering::SeqCst);
     }
@@ -117,8 +118,10 @@ async fn teardown_handle(handle: ProcHandle) {
         *guard = None;
     }
     handle.io.terminate().await;
-    if let Some(stdin) = &handle.stdin {
-        *stdin.lock().await = None;
+    if let Some(stdin) = &handle.stdin
+        && let Ok(mut guard) = tokio::time::timeout(std::time::Duration::from_millis(500), stdin.lock()).await
+    {
+        *guard = None;
     }
     // `handle.io` drops here → releases the slot's io clone.
 }
@@ -214,7 +217,7 @@ impl SuspendController {
             *self.current_abort.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.reader.abort_handle());
             *slot = Slot::Active(handle);
         }
-        self.last_activity.store(now_ms);
+        self.last_activity.touch(now_ms);
         Ok(())
     }
 
@@ -622,5 +625,19 @@ mod tests {
         // Full 10-minute idle TTL after turn completion → suspends cleanly.
         assert!(ctrl.suspend_if_idle(1_320_000, false).await);
         assert!(!ctrl.is_active().await);
+    }
+
+    /// `ensure_awake` uses monotonic `touch()` so an earlier caller timestamp
+    /// (e.g. captured before awaiting `slot.lock()`) can never move
+    /// `last_activity` backwards.
+    #[tokio::test]
+    async fn ensure_awake_never_moves_last_activity_backwards() {
+        let (h, _a) = fake_handle();
+        let ctrl = SuspendController::active(h, Some(100), 1_000);
+        ctrl.ensure_awake(500, || async { panic!("must not wake an Active slot") })
+            .await
+            .unwrap();
+        assert_eq!(ctrl.last_activity(), 1_000);
+        assert!(!ctrl.suspend_if_idle(1_050, false).await);
     }
 }

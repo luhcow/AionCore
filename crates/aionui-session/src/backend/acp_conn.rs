@@ -920,6 +920,8 @@ impl AcpSessionBackend {
             reader.abort();
             *self.stdin.lock().await = None;
             io.terminate().await;
+            *self.pending_init.lock().await = None;
+            *self.pending_open.lock().await = None;
             *self.pending_resume_sid.lock().await = None;
             *self.acp_session_id.lock().await = resume_sid;
             return Err(e);
@@ -1215,6 +1217,9 @@ async fn reader_task(ctx: ReaderCtx) {
                                 )
                                 .await;
                             } else if frame.get("error").is_some() {
+                                // Clear any stashed resume sid so replay suppression does
+                                // not remain stuck enabled after a failed `session/load`.
+                                *pending_resume_sid.lock().await = None;
                                 // 9a-ACP: a connect-time `session/new`|`session/load` ERROR
                                 // (auth required / bad resume sid / setup rejected) was
                                 // previously swallowed → opaque hang. Synthesize an error
@@ -2479,6 +2484,17 @@ impl SessionBackend for AcpSessionBackend {
             Command::Cancel { target } => {
                 if let CancelTarget::Tool(_) = target {
                     return Err(BackendError::CommandNotSupported { command: "cancel_tool" });
+                }
+                // F-4 / idempotent cancel (parity with claude_conn and codex_conn):
+                // if no turn is in flight and no prompt is pending (e.g. idle or
+                // Dormant after idle-suspend), return Ok(NoTurn) without waking or
+                // writing to closed stdin.
+                if !self.turn_in_flight.load(Ordering::SeqCst) && self.pending_prompts.lock().await.is_empty() {
+                    return Ok(CommandReceipt {
+                        accepted: true,
+                        admission: Admission::NoTurn,
+                        turn_gen: self.turn_gen.load(Ordering::SeqCst),
+                    });
                 }
                 // ACP `session/cancel` is a NOTIFICATION (no id, no response). The
                 // agent confirms by returning stopReason:cancelled on the in-flight
@@ -4910,9 +4926,11 @@ mod tests {
         .expect("must not hang");
         assert!(got_result);
 
-        // Wait for the reader to process frame id=1 and drain pending_prompts.
+        // Wait for the reader to process frame id=1, drain pending_prompts, and
+        // clear turn_in_flight (avoids polling only pending_prompts before the
+        // atomic store runs).
         for _ in 0..50 {
-            if backend.pending_prompts.lock().await.is_empty() {
+            if backend.pending_prompts.lock().await.is_empty() && !backend.turn_in_flight.load(Ordering::SeqCst) {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -4940,9 +4958,14 @@ mod tests {
             env: Vec::new(),
             cwd: None,
         };
-        let backend =
-            AcpSessionBackend::build_with_io_suspending("acp-agy-wake", Box::new(io), spawner.clone(), command, 40)
-                .await;
+        let backend = AcpSessionBackend::build_with_io_suspending(
+            "acp-agy-wake",
+            Box::new(io),
+            spawner.clone(),
+            command,
+            600_000,
+        )
+        .await;
         let (duplex_client, _duplex_server) = tokio::io::duplex(64);
         *backend.stdin.lock().await = Some(Box::new(duplex_client));
         backend.bind_for_test("acp-sid-agy").await;
@@ -4950,7 +4973,7 @@ mod tests {
         assert!(
             backend
                 .suspend
-                .suspend_if_idle(aionui_common::now_ms() + 10_000, false)
+                .suspend_if_idle(aionui_common::now_ms() + 1_000_000, false)
                 .await
         );
         assert_eq!(
@@ -4978,5 +5001,50 @@ mod tests {
             vec!["acp".to_string(), "--dangerously-skip-permissions".to_string()],
             "wake must preserve Antigravity full-auto launch flag"
         );
+    }
+
+    /// F-4: `Command::Cancel` on an idle-suspended (Dormant) ACP session must
+    /// return idempotent `Ok(NoTurn)` without waking the process or failing on
+    /// closed stdin.
+    #[tokio::test]
+    async fn f4_cancel_on_dormant_acp_session_is_idempotent_noop() {
+        use crate::testing::FakeSpawner;
+
+        let spawner = Arc::new(FakeSpawner::new());
+        let command = aionui_common::CommandSpec {
+            command: "agy".into(),
+            args: vec!["acp".into()],
+            env: Vec::new(),
+            cwd: None,
+        };
+        let backend = AcpSessionBackend::build_with_io_suspending(
+            "acp-cancel-dormant",
+            Box::new(FakeAgentIo::never_exits(Vec::new())),
+            spawner.clone(),
+            command,
+            600_000,
+        )
+        .await;
+        backend.bind_for_test("acp-sid-cancel").await;
+
+        assert!(
+            backend
+                .suspend
+                .suspend_if_idle(aionui_common::now_ms() + 1_000_000, false)
+                .await
+        );
+        assert!(!backend.suspend.is_active().await, "now Dormant");
+        assert!(backend.stdin.lock().await.is_none(), "stdin cleared while Dormant");
+
+        let receipt = backend
+            .dispatch(Command::Cancel {
+                target: CancelTarget::Turn,
+            })
+            .await
+            .expect("cancel on Dormant ACP session must succeed idempotently");
+        assert!(receipt.accepted);
+        assert_eq!(receipt.admission, Admission::NoTurn);
+        assert!(!backend.suspend.is_active().await, "cancel must keep session Dormant");
+        assert_eq!(spawner.call_count(), 0, "cancel must not respawn the process");
     }
 }
