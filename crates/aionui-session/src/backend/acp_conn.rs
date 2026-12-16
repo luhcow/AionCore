@@ -38,7 +38,7 @@ use futures_util::stream::{BoxStream, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, broadcast};
 
-use super::suspend::{ProcHandle, SuspendController, spawn_idle_timer};
+use super::suspend::{ActivityClock, ProcHandle, SuspendController, spawn_idle_timer};
 use super::types::{
     Admission, BackendError, CancelTarget, Command, CommandReceipt, ContentBlock, PermissionDecision, SessionEnvelope,
     SessionSpec,
@@ -617,6 +617,7 @@ impl AcpSessionBackend {
         let pending_perm_options = Arc::new(Mutex::new(HashMap::new()));
         let discovered = Arc::new(std::sync::Mutex::new(Discovered::default()));
         let turn_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let activity = ActivityClock::new(aionui_common::now_ms());
         let (event_tx, _) = broadcast::channel(1024);
 
         let (stdin, stdout) = match io.take_stdio().await {
@@ -640,6 +641,7 @@ impl AcpSessionBackend {
             discovered: discovered.clone(),
             stdin: stdin.clone(),
             turn_in_flight: turn_in_flight.clone(),
+            activity: activity.clone(),
         };
         let reader = start_acp_reader(&reader_state, stdout, io.clone());
 
@@ -656,10 +658,10 @@ impl AcpSessionBackend {
                 .map(|ctx| format!("[Assistant Rules]\n{ctx}\n[/Assistant Rules]")),
         );
 
-        let suspend = Arc::new(SuspendController::active(
-            ProcHandle::new(reader, io),
+        let suspend = Arc::new(SuspendController::active_with_clock(
+            ProcHandle::new(reader, io).with_stdin(stdin.clone()),
             idle_ttl_ms,
-            aionui_common::now_ms(),
+            activity,
         ));
         let idle_timer = {
             let tif = turn_in_flight.clone();
@@ -675,6 +677,10 @@ impl AcpSessionBackend {
                 aionui_common::now_ms,
                 move || tif.load(std::sync::atomic::Ordering::SeqCst),
                 move || {
+                    tracing::info!(
+                        session_id = %sid,
+                        "acp backend idle-suspended; subprocess reaped"
+                    );
                     let _ = etx.send(SessionEnvelope {
                         session_id: sid.clone(),
                         turn_gen: tgen.load(std::sync::atomic::Ordering::SeqCst),
@@ -880,6 +886,12 @@ impl AcpSessionBackend {
                 "acp wake: no spawner/command (suspension not enabled)".into(),
             ));
         };
+        let resume_sid = self.acp_session_id.lock().await.clone();
+        tracing::info!(
+            session_id = %self.session_id,
+            has_resume_sid = resume_sid.is_some(),
+            "acp backend waking from idle suspend; respawning subprocess"
+        );
         let mut cmd = command.clone();
         cmd.args.extend(self.wake.config.extra_args.iter().cloned());
         merge_spawn_env(&mut cmd, &self.wake.config.spawn_env);
@@ -896,18 +908,25 @@ impl AcpSessionBackend {
             None => (None, None),
         };
         *self.stdin.lock().await = stdin;
+        self.pending_set.lock().await.clear();
+        self.pending_perm_options.lock().await.clear();
         let reader = start_acp_reader(&self.reader_state, stdout, io.clone());
         // Replay the handshake against the bound sid (resume re-attach via
         // session/load). The binding survived the suspend. On a handshake failure,
-        // abort the just-started reader so its AgentIo clone releases and the
-        // freshly-spawned child is reaped (kill_on_drop) — else it leaks (the
-        // controller never takes ownership of a failed wake's handle).
-        let resume_sid = self.acp_session_id.lock().await.clone();
+        // abort the just-started reader, restore the resume anchor (which
+        // `run_handshake` cleared before writing `session/load`), clear stdin,
+        // and group-kill the freshly-spawned child so it cannot leak.
         if let Err(e) = self.run_handshake(resume_sid.as_deref()).await {
             reader.abort();
+            *self.stdin.lock().await = None;
+            io.terminate().await;
+            *self.pending_init.lock().await = None;
+            *self.pending_open.lock().await = None;
+            *self.pending_resume_sid.lock().await = None;
+            *self.acp_session_id.lock().await = resume_sid;
             return Err(e);
         }
-        Ok(ProcHandle::new(reader, io))
+        Ok(ProcHandle::new(reader, io).with_stdin(self.stdin.clone()))
     }
 }
 
@@ -949,6 +968,7 @@ struct ReaderCtx {
     discovered: Arc<std::sync::Mutex<Discovered>>,
     stdin: Arc<Mutex<Option<aionui_process::BoxedStdin>>>,
     turn_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    activity: ActivityClock,
 }
 
 /// The process-independent share of `ReaderCtx`: everything cloned into the
@@ -974,6 +994,9 @@ struct AcpReaderState {
     /// terminal (synthesized TurnResult / Detached). The idle timer reads it so a
     /// streaming turn is never suspended mid-flight.
     turn_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    /// Shared activity clock updated on turn completion BEFORE clearing
+    /// `turn_in_flight`, so idle TTL counts from turn completion.
+    activity: ActivityClock,
 }
 
 /// Spawn an ACP JSON-RPC reader over `stdout`/`io` using the shared state. Used
@@ -1002,6 +1025,7 @@ fn start_acp_reader(
             discovered: state.discovered,
             stdin: state.stdin,
             turn_in_flight: state.turn_in_flight,
+            activity: state.activity,
         })
         .await;
     })
@@ -1059,9 +1083,13 @@ async fn reader_task(ctx: ReaderCtx) {
         discovered,
         stdin,
         turn_in_flight,
+        activity,
     } = ctx;
 
     let Some(stdout) = stdout else {
+        pending_prompts.lock().await.clear();
+        activity.touch(aionui_common::now_ms());
+        turn_in_flight.store(false, Ordering::SeqCst);
         emit(
             &event_tx,
             &session_id,
@@ -1189,6 +1217,9 @@ async fn reader_task(ctx: ReaderCtx) {
                                 )
                                 .await;
                             } else if frame.get("error").is_some() {
+                                // Clear any stashed resume sid so replay suppression does
+                                // not remain stuck enabled after a failed `session/load`.
+                                *pending_resume_sid.lock().await = None;
                                 // 9a-ACP: a connect-time `session/new`|`session/load` ERROR
                                 // (auth required / bad resume sid / setup rejected) was
                                 // previously swallowed → opaque hang. Synthesize an error
@@ -1290,10 +1321,17 @@ async fn reader_task(ctx: ReaderCtx) {
                             if pending.superseded && !has_error {
                                 // Handover from superseded prompt to the active Steer
                                 // prompt: accumulate any reported usage from the first
-                                // segment, keep `turn_in_flight` true, and suppress
-                                // `TurnResult` so the reducer stays `Running`.
+                                // segment, keep `turn_in_flight` true while the successor
+                                // is still pending, and suppress `TurnResult` so the
+                                // reducer stays `Running`. If the successor already
+                                // completed out-of-order (`remaining_empty`), clear
+                                // `turn_in_flight` so idle reaping is never stuck.
                                 if let Some(usage_ev) = parse_acp_result_usage(&frame) {
                                     emit(&event_tx, &session_id, pending.turn_gen, usage_ev);
+                                }
+                                if remaining_empty {
+                                    activity.touch(aionui_common::now_ms());
+                                    turn_in_flight.store(false, Ordering::SeqCst);
                                 }
                                 tracing::debug!(
                                     conversation_id = %session_id,
@@ -1309,9 +1347,11 @@ async fn reader_task(ctx: ReaderCtx) {
                                     "acp: superseded prompt errored while successor still pending"
                                 );
                             } else {
-                                // F-4: the prompt-response terminal ends the turn → clear
-                                // the turn-active flag so the idle timer may suspend.
+                                // F-4: the prompt-response terminal ends the turn → refresh
+                                // `last_activity` strictly BEFORE clearing `turn_in_flight`
+                                // so idle TTL counts from turn completion, not turn start.
                                 if remaining_empty {
+                                    activity.touch(aionui_common::now_ms());
                                     turn_in_flight.store(false, Ordering::SeqCst);
                                 }
                                 // G1-B: only peek stderr for an ERROR terminal (the cause
@@ -1344,9 +1384,10 @@ async fn reader_task(ctx: ReaderCtx) {
     }
 
     // F-4: the reader loop ended (process exited / stdout EOF) → any in-flight turn
-    // is terminal. Clear pending prompts and the turn-active flag so the idle timer
-    // is unblocked and no stale pending prompts survive.
+    // is terminal. Clear pending prompts, touch activity, and clear the turn-active
+    // flag so the idle timer is unblocked and no stale pending prompts survive.
     pending_prompts.lock().await.clear();
+    activity.touch(aionui_common::now_ms());
     turn_in_flight.store(false, Ordering::SeqCst);
 
     // Backend session gone (process exited / stdout EOF): signal the live binding
@@ -2366,9 +2407,20 @@ impl SessionBackend for AcpSessionBackend {
                     .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
                     .await?;
                 // F-4: mark the turn in flight so the idle timer won't suspend the
-                // ACP CLI mid-turn (the reader clears it at the prompt-response terminal).
+                // ACP CLI while waiting for handshake or mid-turn (the reader clears
+                // it at the prompt-response terminal; any dispatch error below rolls
+                // it back so a failed send never pins the idle reaper forever).
                 self.turn_in_flight.store(true, Ordering::SeqCst);
-                let sid = self.bound_session().await?;
+                let sid = match self.bound_session().await {
+                    Ok(sid) => sid,
+                    Err(e) => {
+                        if self.pending_prompts.lock().await.is_empty() {
+                            self.suspend.touch(aionui_common::now_ms());
+                            self.turn_in_flight.store(false, Ordering::SeqCst);
+                        }
+                        return Err(e);
+                    }
+                };
                 let cur_gen = self.turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 let id = self.next_rpc_id();
                 // Record the pending prompt so the reader synthesizes the terminal
@@ -2384,14 +2436,34 @@ impl SessionBackend for AcpSessionBackend {
                 // block as a leading text block (ACP has no system-prompt field).
                 // Drained once via take() so later turns are unaffected.
                 let mut prompt = build_prompt_blocks(&content);
-                if let Some(preamble) = self.pending_preamble.lock().await.take() {
+                let preamble_taken = self.pending_preamble.lock().await.take();
+                if let Some(preamble) = preamble_taken.as_ref() {
                     prompt.insert(0, json!({ "type": "text", "text": preamble }));
                 }
-                self.write_frame(json!({
-                    "jsonrpc": "2.0", "id": id, "method": "session/prompt",
-                    "params": { "sessionId": sid, "prompt": prompt }
-                }))
-                .await?;
+                if let Err(e) = self
+                    .write_frame(json!({
+                        "jsonrpc": "2.0", "id": id, "method": "session/prompt",
+                        "params": { "sessionId": sid, "prompt": prompt }
+                    }))
+                    .await
+                {
+                    let remaining_empty = {
+                        let mut guard = self.pending_prompts.lock().await;
+                        guard.remove(&id);
+                        guard.is_empty()
+                    };
+                    if let Some(preamble) = preamble_taken {
+                        let mut slot = self.pending_preamble.lock().await;
+                        if slot.is_none() {
+                            *slot = Some(preamble);
+                        }
+                    }
+                    if remaining_empty {
+                        self.suspend.touch(aionui_common::now_ms());
+                        self.turn_in_flight.store(false, Ordering::SeqCst);
+                    }
+                    return Err(e);
+                }
                 // PromptAccepted is Synthesized: the prompt is on the wire, so the
                 // conversation's pending queue can drain now (the terminal arrives
                 // later via the response). Only when a client_msg_id was supplied.
@@ -2412,6 +2484,17 @@ impl SessionBackend for AcpSessionBackend {
             Command::Cancel { target } => {
                 if let CancelTarget::Tool(_) = target {
                     return Err(BackendError::CommandNotSupported { command: "cancel_tool" });
+                }
+                // F-4 / idempotent cancel (parity with claude_conn and codex_conn):
+                // if no turn is in flight and no prompt is pending (e.g. idle or
+                // Dormant after idle-suspend), return Ok(NoTurn) without waking or
+                // writing to closed stdin.
+                if !self.turn_in_flight.load(Ordering::SeqCst) && self.pending_prompts.lock().await.is_empty() {
+                    return Ok(CommandReceipt {
+                        accepted: true,
+                        admission: Admission::NoTurn,
+                        turn_gen: self.turn_gen.load(Ordering::SeqCst),
+                    });
                 }
                 // ACP `session/cancel` is a NOTIFICATION (no id, no response). The
                 // agent confirms by returning stopReason:cancelled on the in-flight
@@ -2572,7 +2655,17 @@ impl SessionBackend for AcpSessionBackend {
                 self.suspend
                     .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
                     .await?;
-                let sid = self.bound_session().await?;
+                self.turn_in_flight.store(true, Ordering::SeqCst);
+                let sid = match self.bound_session().await {
+                    Ok(sid) => sid,
+                    Err(e) => {
+                        if self.pending_prompts.lock().await.is_empty() {
+                            self.suspend.touch(aionui_common::now_ms());
+                            self.turn_in_flight.store(false, Ordering::SeqCst);
+                        }
+                        return Err(e);
+                    }
+                };
                 let cur_gen = self.turn_gen.load(Ordering::SeqCst);
                 let new_id = self.next_rpc_id();
                 let prior_active_ids: Vec<u64> = {
@@ -2599,12 +2692,19 @@ impl SessionBackend for AcpSessionBackend {
                     "params": { "sessionId": sid, "prompt": prompt }
                 });
                 if let Err(err) = self.write_frame(frame).await {
-                    let mut pending = self.pending_prompts.lock().await;
-                    pending.remove(&new_id);
-                    for rpc_id in prior_active_ids {
-                        if let Some(entry) = pending.get_mut(&rpc_id) {
-                            entry.superseded = false;
+                    let remaining_empty = {
+                        let mut pending = self.pending_prompts.lock().await;
+                        pending.remove(&new_id);
+                        for rpc_id in prior_active_ids {
+                            if let Some(entry) = pending.get_mut(&rpc_id) {
+                                entry.superseded = false;
+                            }
                         }
+                        pending.is_empty()
+                    };
+                    if remaining_empty {
+                        self.suspend.touch(aionui_common::now_ms());
+                        self.turn_in_flight.store(false, Ordering::SeqCst);
                     }
                     return Err(match err {
                         BackendError::Transport(_) => err,
@@ -2764,6 +2864,8 @@ impl SessionBackend for AcpSessionBackend {
 
     async fn terminate(&self) {
         self.suspend.terminate().await;
+        self.pending_prompts.lock().await.clear();
+        self.turn_in_flight.store(false, Ordering::SeqCst);
     }
 }
 
@@ -4445,7 +4547,7 @@ mod tests {
         for _ in 0..10 {
             match tokio::time::timeout(std::time::Duration::from_millis(80), events.next()).await {
                 Ok(Some(env)) => match env.event {
-                    SessionEvent::UsageDelta { total_tokens, .. } if total_tokens == 20 => {
+                    SessionEvent::UsageDelta { total_tokens: 20, .. } => {
                         saw_seg1_usage = true;
                         break;
                     }
@@ -4601,13 +4703,8 @@ mod tests {
         )
         .with_gated_tail(Vec::new());
         let release_stdout = fake.stdout_releaser();
-        let release_exit = {
-            let gate = fake.stdout_releaser();
-            drop(gate);
-            // FakeAgentIo::new has exit_ready=false; release_exit unlocks wait_for_exit.
-            fake.release_exit();
-        };
-        let _ = release_exit;
+        // FakeAgentIo::new has exit_ready=false; release_exit unlocks wait_for_exit.
+        fake.release_exit();
         let backend = Arc::new(AcpSessionBackend::build_with_io_steer("sess-crash", Box::new(fake)).await);
         backend.bind_for_test("acp-sid").await;
 
@@ -4664,5 +4761,290 @@ mod tests {
         );
         assert!(!backend.turn_in_flight.load(Ordering::SeqCst));
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), run).await;
+    }
+
+    /// F-4: completing a long-running turn refreshes `last_activity` strictly
+    /// BEFORE clearing `turn_in_flight`, so the session gets a full `idle_ttl_ms`
+    /// grace period after turn completion instead of being reaped immediately.
+    #[tokio::test]
+    async fn f4_turn_completion_refreshes_last_activity_for_full_idle_grace() {
+        use crate::testing::FakeSpawner;
+        use futures_util::StreamExt as _;
+
+        let tail = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"stopReason\":\"end_turn\"}}\n".to_vec();
+        let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_tail(tail);
+        let release = fake.stdout_releaser();
+        let command = aionui_common::CommandSpec {
+            command: "agy".into(),
+            args: vec!["acp".into()],
+            env: Vec::new(),
+            cwd: None,
+        };
+        let ttl_ms = 600_000;
+        let backend = AcpSessionBackend::build_with_io_suspending(
+            "acp-long-turn",
+            Box::new(fake),
+            Arc::new(FakeSpawner::new()),
+            command,
+            ttl_ms,
+        )
+        .await;
+        backend.bind_for_test("acp-sid-long").await;
+
+        let mut events = backend.events();
+        backend
+            .dispatch(Command::Send {
+                content: vec![ContentBlock::Text("long task".into())],
+                metadata: super::super::types::CommandMeta::default(),
+            })
+            .await
+            .expect("send accepted");
+
+        // Simulate a turn that started > 10 minutes ago (far older than ttl_ms).
+        backend.suspend.set_last_activity_for_test(1_000);
+        let now_before = aionui_common::now_ms();
+        assert!(
+            !backend.suspend.suspend_if_idle(now_before, true).await,
+            "in-flight turn blocks suspension"
+        );
+
+        // Complete the turn.
+        release();
+        let got_result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(env) = events.next().await {
+                if matches!(env.event, SessionEvent::TurnResult { .. }) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("must not hang");
+        assert!(got_result, "turn terminal arrived");
+        assert!(
+            !backend.turn_in_flight.load(Ordering::SeqCst),
+            "turn_in_flight cleared at terminal"
+        );
+        let completed_at = backend.suspend.last_activity();
+        assert!(
+            completed_at >= now_before,
+            "turn completion must refresh last_activity (expected >= {now_before}, got {completed_at})"
+        );
+        // Right after completion, must NOT suspend yet.
+        assert!(
+            !backend.suspend.suspend_if_idle(completed_at + 1_000, false).await,
+            "must not immediately reap after a long turn finishes"
+        );
+        assert!(backend.suspend.is_active().await);
+        // After a full idle_ttl_ms of actual idleness, suspends cleanly.
+        assert!(backend.suspend.suspend_if_idle(completed_at + ttl_ms, false).await);
+        assert!(!backend.suspend.is_active().await);
+    }
+
+    /// F-4: a `dispatch(Command::Send)` failure (broken stdin) must clear
+    /// `turn_in_flight`, remove the dangling `pending_prompts` entry, and
+    /// restore any un-sent preamble so idle reaping is never stuck.
+    #[tokio::test]
+    async fn f4_send_write_failure_clears_turn_in_flight_and_pending_prompts() {
+        let backend =
+            AcpSessionBackend::build_with_io("acp-send-fail", Box::new(FakeAgentIo::never_exits(Vec::new()))).await;
+        backend.bind_for_test("acp-sid-fail").await;
+        backend.set_pending_preamble_for_test("RULES").await;
+        *backend.stdin.lock().await = None;
+
+        let err = backend
+            .dispatch(Command::Send {
+                content: vec![ContentBlock::Text("hello".into())],
+                metadata: super::super::types::CommandMeta::default(),
+            })
+            .await
+            .expect_err("broken stdin must fail dispatch");
+        assert!(matches!(err, BackendError::Transport(_)));
+        assert!(
+            !backend.turn_in_flight.load(Ordering::SeqCst),
+            "failed send must not strand turn_in_flight=true"
+        );
+        assert!(
+            backend.pending_prompts.lock().await.is_empty(),
+            "failed send must remove dangling pending_prompts entry"
+        );
+        assert_eq!(
+            backend.pending_preamble.lock().await.as_deref(),
+            Some("RULES"),
+            "failed send must restore unsent preamble"
+        );
+    }
+
+    /// F-4: if a Steer successor finishes BEFORE its superseded prompt returns
+    /// its handover response, the final superseded response must clear
+    /// `turn_in_flight` once `pending_prompts` drains to empty.
+    #[tokio::test]
+    async fn f4_out_of_order_superseded_handover_clears_turn_in_flight() {
+        use futures_util::StreamExt as _;
+
+        let tail = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"stopReason\":\"end_turn\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"stopReason\":\"end_turn\"}}\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_tail(tail);
+        let release = fake.stdout_releaser();
+        let backend = AcpSessionBackend::build_with_io_steer("acp-ooo-steer", Box::new(fake)).await;
+
+        backend.turn_in_flight.store(true, Ordering::SeqCst);
+        {
+            let mut pending = backend.pending_prompts.lock().await;
+            pending.insert(
+                1,
+                PendingPrompt {
+                    turn_gen: 1,
+                    superseded: true,
+                },
+            );
+            pending.insert(
+                2,
+                PendingPrompt {
+                    turn_gen: 1,
+                    superseded: false,
+                },
+            );
+        }
+
+        let mut events = backend.events();
+        release();
+
+        let got_result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(env) = events.next().await {
+                if matches!(env.event, SessionEvent::TurnResult { .. }) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("must not hang");
+        assert!(got_result);
+
+        // Wait for the reader to process frame id=1, drain pending_prompts, and
+        // clear turn_in_flight (avoids polling only pending_prompts before the
+        // atomic store runs).
+        for _ in 0..50 {
+            if backend.pending_prompts.lock().await.is_empty() && !backend.turn_in_flight.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(backend.pending_prompts.lock().await.is_empty());
+        assert!(
+            !backend.turn_in_flight.load(Ordering::SeqCst),
+            "draining the final superseded response must clear turn_in_flight"
+        );
+    }
+
+    /// F-4: idle suspension group-kills via `AgentIo::terminate()`, clears the
+    /// retained stdin handle while Dormant, and preserves Antigravity's
+    /// `--dangerously-skip-permissions` launch flag on wake.
+    #[tokio::test]
+    async fn f4_suspend_terminates_process_clears_stdin_and_wake_preserves_agy_flags() {
+        use crate::testing::{CountingTerminateIo, FakeSpawner};
+
+        let io = CountingTerminateIo::new();
+        let terminate_count = io.terminate_counter();
+        let spawner = Arc::new(FakeSpawner::new());
+        let command = aionui_common::CommandSpec {
+            command: "agy".into(),
+            args: vec!["acp".into(), "--dangerously-skip-permissions".into()],
+            env: Vec::new(),
+            cwd: None,
+        };
+        let backend = AcpSessionBackend::build_with_io_suspending(
+            "acp-agy-wake",
+            Box::new(io),
+            spawner.clone(),
+            command,
+            600_000,
+        )
+        .await;
+        let (duplex_client, _duplex_server) = tokio::io::duplex(64);
+        *backend.stdin.lock().await = Some(Box::new(duplex_client));
+        backend.bind_for_test("acp-sid-agy").await;
+
+        assert!(
+            backend
+                .suspend
+                .suspend_if_idle(aionui_common::now_ms() + 1_000_000, false)
+                .await
+        );
+        assert_eq!(
+            terminate_count.load(Ordering::SeqCst),
+            1,
+            "idle suspend must invoke AgentIo::terminate() once"
+        );
+        assert!(
+            backend.stdin.lock().await.is_none(),
+            "idle suspend must clear retained stdin while Dormant"
+        );
+
+        let err = backend
+            .dispatch(Command::Send {
+                content: vec![ContentBlock::Text("wake agy".into())],
+                metadata: super::super::types::CommandMeta::default(),
+            })
+            .await
+            .expect_err("FakeSpawner errs after recording command");
+        assert!(matches!(err, BackendError::Transport(_)));
+        let spec = spawner.last_command().await.expect("wake spawn recorded");
+        assert_eq!(spec.command.to_str(), Some("agy"));
+        assert_eq!(
+            spec.args,
+            vec!["acp".to_string(), "--dangerously-skip-permissions".to_string()],
+            "wake must preserve Antigravity full-auto launch flag"
+        );
+    }
+
+    /// F-4: `Command::Cancel` on an idle-suspended (Dormant) ACP session must
+    /// return idempotent `Ok(NoTurn)` without waking the process or failing on
+    /// closed stdin.
+    #[tokio::test]
+    async fn f4_cancel_on_dormant_acp_session_is_idempotent_noop() {
+        use crate::testing::FakeSpawner;
+
+        let spawner = Arc::new(FakeSpawner::new());
+        let command = aionui_common::CommandSpec {
+            command: "agy".into(),
+            args: vec!["acp".into()],
+            env: Vec::new(),
+            cwd: None,
+        };
+        let backend = AcpSessionBackend::build_with_io_suspending(
+            "acp-cancel-dormant",
+            Box::new(FakeAgentIo::never_exits(Vec::new())),
+            spawner.clone(),
+            command,
+            600_000,
+        )
+        .await;
+        backend.bind_for_test("acp-sid-cancel").await;
+
+        assert!(
+            backend
+                .suspend
+                .suspend_if_idle(aionui_common::now_ms() + 1_000_000, false)
+                .await
+        );
+        assert!(!backend.suspend.is_active().await, "now Dormant");
+        assert!(backend.stdin.lock().await.is_none(), "stdin cleared while Dormant");
+
+        let receipt = backend
+            .dispatch(Command::Cancel {
+                target: CancelTarget::Turn,
+            })
+            .await
+            .expect("cancel on Dormant ACP session must succeed idempotently");
+        assert!(receipt.accepted);
+        assert_eq!(receipt.admission, Admission::NoTurn);
+        assert!(!backend.suspend.is_active().await, "cancel must keep session Dormant");
+        assert_eq!(spawner.call_count(), 0, "cancel must not respawn the process");
     }
 }

@@ -39,23 +39,91 @@ use tokio::task::{AbortHandle, JoinHandle};
 use super::types::BackendError;
 use crate::adapter::AgentIo;
 
-/// The process-bound pair a suspend drops and a wake recreates: the reader task
-/// draining stdout, and the `AgentIo` whose last clone-drop reaps the child
-/// (`kill_on_drop`). Aborting the reader releases its `io` clone; dropping the
-/// slot's `io` then reaps the process.
+/// The process-bound pair a suspend tears down and a wake recreates: the reader
+/// task draining stdout, the `AgentIo` handle whose `terminate()` group-kills the
+/// child process tree, and an optional reference to the backend's shared `stdin`
+/// slot so suspend/terminate can close stdin under the controller's `slot` lock
+/// (sending graceful EOF and ensuring no dangling fd survives while Dormant).
 pub struct ProcHandle {
     pub reader: JoinHandle<()>,
-    /// Held only as a drop-guard: this is the slot's strong `AgentIo` clone. It is
-    /// never read directly — its job is to keep (and, when the slot drops/suspends,
-    /// release) the last reference so the `ManagedProcess` is reaped (`kill_on_drop`).
-    #[allow(dead_code)]
     pub io: Arc<dyn AgentIo>,
+    stdin: Option<Arc<Mutex<Option<aionui_process::BoxedStdin>>>>,
 }
 
 impl ProcHandle {
     pub fn new(reader: JoinHandle<()>, io: Arc<dyn AgentIo>) -> Self {
-        Self { reader, io }
+        Self {
+            reader,
+            io,
+            stdin: None,
+        }
     }
+
+    /// Attach the backend's shared stdin slot so `suspend_if_idle` and
+    /// `terminate` clear it under the `slot` lock (cannot race `wake_handle`).
+    pub fn with_stdin(mut self, stdin: Arc<Mutex<Option<aionui_process::BoxedStdin>>>) -> Self {
+        self.stdin = Some(stdin);
+        self
+    }
+}
+
+/// Cloneable handle to a [`SuspendController`]'s `last_activity` clock.
+///
+/// Construct this BEFORE spawning a backend's reader task so the reader can
+/// `touch(now_ms)` on turn completion (strictly BEFORE clearing `turn_in_flight`)
+/// without creating an `Arc` cycle back to `SuspendController`.
+#[derive(Clone)]
+pub struct ActivityClock {
+    last_activity: Arc<AtomicI64>,
+}
+
+impl ActivityClock {
+    pub fn new(now_ms: i64) -> Self {
+        Self {
+            last_activity: Arc::new(AtomicI64::new(now_ms)),
+        }
+    }
+
+    /// Advance `last_activity` monotonically (never moves backwards).
+    pub fn touch(&self, now_ms: i64) {
+        self.last_activity.fetch_max(now_ms, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn store(&self, now_ms: i64) {
+        self.last_activity.store(now_ms, Ordering::SeqCst);
+    }
+
+    fn load(&self) -> i64 {
+        self.last_activity.load(Ordering::SeqCst)
+    }
+}
+
+/// Shared Active → Dormant teardown for both `suspend_if_idle` and `terminate`.
+///
+/// Ordering is load-bearing:
+/// 1. Abort the reader FIRST so it can never observe child stdout EOF and
+///    emit a spurious `SessionEvent::Detached` (which the pump would read as a crash).
+/// 2. Best-effort close stdin without blocking (via `try_lock`) so a healthy
+///    idle child observes stdin EOF and can exit gracefully within `kill`'s grace window.
+/// 3. Call `io.terminate().await` to group-kill the entire CLI process tree
+///    (and escaped descendants) so wrappers/subprocesses never leak RSS.
+/// 4. Clear the shared stdin slot under `slot` lock once the child is dead so
+///    no closed fd lingers while Dormant (and never races a subsequent wake).
+async fn teardown_handle(handle: ProcHandle) {
+    handle.reader.abort();
+    if let Some(stdin) = &handle.stdin
+        && let Ok(mut guard) = stdin.try_lock()
+    {
+        *guard = None;
+    }
+    handle.io.terminate().await;
+    if let Some(stdin) = &handle.stdin
+        && let Ok(mut guard) = tokio::time::timeout(std::time::Duration::from_millis(500), stdin.lock()).await
+    {
+        *guard = None;
+    }
+    // `handle.io` drops here → releases the slot's io clone.
 }
 
 /// Active (process live) ⇄ Dormant (closed; respawns on next dispatch).
@@ -75,8 +143,10 @@ impl Slot {
 /// timer-driven close can never race a dispatch-driven wake (no TOCTOU).
 pub struct SuspendController {
     slot: Mutex<Slot>,
-    /// Last dispatch time (ms). Read by the idle check, written on every wake/note.
-    last_activity: AtomicI64,
+    /// Last activity time (ms). Refreshed on dispatch (`ensure_awake`) AND on
+    /// turn completion (`touch`), so idle TTL counts from turn completion rather
+    /// than turn start.
+    last_activity: ActivityClock,
     /// None = never suspend (production default). Some(ttl) = close after `ttl` ms idle.
     idle_ttl_ms: Option<i64>,
     /// The current reader's abort handle, mirrored here so the backend's sync
@@ -86,15 +156,29 @@ pub struct SuspendController {
 }
 
 impl SuspendController {
-    /// Start Active with an already-spawned process pair.
+    /// Start Active with an already-spawned process pair (test convenience).
+    #[cfg(test)]
     pub fn active(handle: ProcHandle, idle_ttl_ms: Option<i64>, now_ms: i64) -> Self {
+        Self::active_with_clock(handle, idle_ttl_ms, ActivityClock::new(now_ms))
+    }
+
+    /// Start Active using a caller-owned [`ActivityClock`] already shared with
+    /// the backend's reader task.
+    pub fn active_with_clock(handle: ProcHandle, idle_ttl_ms: Option<i64>, last_activity: ActivityClock) -> Self {
         let abort = handle.reader.abort_handle();
         Self {
             slot: Mutex::new(Slot::Active(handle)),
-            last_activity: AtomicI64::new(now_ms),
+            last_activity,
             idle_ttl_ms,
             current_abort: std::sync::Mutex::new(Some(abort)),
         }
+    }
+
+    /// Refresh `last_activity` monotonically (e.g. when a turn ends or a failed
+    /// dispatch unwinds), so the idle TTL counts from turn completion rather
+    /// than turn start.
+    pub fn touch(&self, now_ms: i64) {
+        self.last_activity.touch(now_ms);
     }
 
     /// The configured idle TTL (None = never suspend). Test/diagnostic.
@@ -103,10 +187,17 @@ impl SuspendController {
         self.idle_ttl_ms
     }
 
-    /// Last dispatch time (ms). Test/diagnostic.
+    /// Last activity time (ms). Test/diagnostic.
     #[cfg(test)]
     pub fn last_activity(&self) -> i64 {
-        self.last_activity.load(Ordering::SeqCst)
+        self.last_activity.load()
+    }
+
+    /// Test-only: backdate `last_activity` so tests can deterministically
+    /// simulate a long-running turn that started long before completion.
+    #[cfg(test)]
+    pub fn set_last_activity_for_test(&self, ts_ms: i64) {
+        self.last_activity.store(ts_ms);
     }
 
     /// Ensure the process is live, spawning (resuming) it under the slot lock if
@@ -126,22 +217,23 @@ impl SuspendController {
             *self.current_abort.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.reader.abort_handle());
             *slot = Slot::Active(handle);
         }
-        self.last_activity.store(now_ms, Ordering::SeqCst);
+        self.last_activity.touch(now_ms);
         Ok(())
     }
 
-    /// If Active, NOT in a live turn, AND idle past `idle_ttl_ms`, close the
-    /// process (abort reader → drop io → `kill_on_drop`) and go Dormant. Returns
-    /// whether it suspended. No-op when `idle_ttl_ms` is None.
+    /// If Active, NOT in a live turn, AND idle past `idle_ttl_ms`, tear down the
+    /// process tree (abort reader → close stdin → `io.terminate()` group-kill →
+    /// drop io) and go Dormant. Returns whether it suspended. No-op when
+    /// `idle_ttl_ms` is None.
     ///
     /// `turn_active` is the load-bearing safety gate: a turn can stream/run tools
-    /// for longer than the idle ttl (normal for a coding agent) without bumping
-    /// `last_activity` (which only moves on dispatch), so without this guard the
-    /// idle timer would abort the reader MID-TURN — severing the in-flight turn
-    /// with no terminal and stranding the FSM in Running forever. The backend sets
-    /// `turn_active` true on `dispatch(Send)` and the reader clears it at the
-    /// turn's terminal; the timer passes it here so an in-flight turn is never
-    /// suspended. (A hung/never-terminating turn therefore also stays resident —
+    /// for longer than the idle ttl (normal for a coding agent), so without this
+    /// guard the idle timer would abort the reader MID-TURN — severing the
+    /// in-flight turn with no terminal and stranding the FSM in Running forever.
+    /// The backend sets `turn_active` true on `dispatch(Send)`, and when the turn
+    /// terminates the reader calls `activity.touch(now_ms)` STRICTLY BEFORE
+    /// clearing `turn_active` so a long turn gets a full `idle_ttl_ms` grace
+    /// period after completion. (A hung/never-terminating turn stays resident —
     /// idle-reap is for IDLE sessions; stuck-Running is an orthogonal concern.)
     ///
     /// Taking the SAME lock as `ensure_awake` is what makes close and wake
@@ -155,12 +247,9 @@ impl SuspendController {
             return false; // never suspend a live turn (the reader is producing output)
         }
         let mut slot = self.slot.lock().await;
-        if slot.is_active() && now_ms - self.last_activity.load(Ordering::SeqCst) >= ttl {
+        if slot.is_active() && now_ms.saturating_sub(self.last_activity.load()) >= ttl {
             if let Slot::Active(handle) = std::mem::replace(&mut *slot, Slot::Dormant) {
-                handle.reader.abort(); // release the io clone the reader holds
-                // `handle.io` drops here → the ManagedProcess is reaped
-                // (kill_on_drop). The backend swaps in fresh stdin on the next wake,
-                // so the now-dangling old stdin is released when its process dies.
+                teardown_handle(handle).await;
             }
             *self.current_abort.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return true;
@@ -180,9 +269,7 @@ impl SuspendController {
     pub async fn terminate(&self) {
         let mut slot = self.slot.lock().await;
         if let Slot::Active(handle) = std::mem::replace(&mut *slot, Slot::Dormant) {
-            handle.reader.abort(); // stop the reader FIRST → no Detached emitted
-            handle.io.terminate().await; // group-kill the CLI process tree (Layer A)
-            // `handle.io` drops here → releases the slot's io clone.
+            teardown_handle(handle).await;
         }
         *self.current_abort.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -474,5 +561,83 @@ mod tests {
             fired.load(Ordering::SeqCst),
             "009 R6: on_suspend fired on the idle-reap"
         );
+    }
+
+    /// Idle suspension must invoke `AgentIo::terminate()` (group-kill the
+    /// process tree, not rely solely on `kill_on_drop`) and clear the attached
+    /// stdin handle under the slot lock so no closed fd lingers while Dormant.
+    #[tokio::test]
+    async fn suspend_if_idle_invokes_io_terminate_and_clears_stdin() {
+        let io = CountingTerminateIo::new();
+        let counter = io.terminate_counter();
+        let io: Arc<dyn AgentIo> = Arc::from(Box::new(io) as Box<dyn AgentIo>);
+        let reader = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        let abort = reader.abort_handle();
+        let (duplex_client, _duplex_server) = tokio::io::duplex(64);
+        let stdin: Arc<Mutex<Option<aionui_process::BoxedStdin>>> = Arc::new(Mutex::new(Some(Box::new(duplex_client))));
+        let ctrl = SuspendController::active(ProcHandle::new(reader, io).with_stdin(stdin.clone()), Some(100), 0);
+
+        assert!(ctrl.suspend_if_idle(150, false).await);
+        for _ in 0..40 {
+            if abort.is_finished() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(abort.is_finished(), "suspend_if_idle aborts the live reader");
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            1,
+            "suspend_if_idle must call AgentIo::terminate() once to group-kill the process tree"
+        );
+        assert!(
+            stdin.lock().await.is_none(),
+            "suspend_if_idle must clear the backend stdin handle while Dormant"
+        );
+        assert!(!ctrl.is_active().await, "slot transitioned to Dormant");
+    }
+
+    /// Calling `touch()` when a long-running turn finishes resets the idle clock
+    /// so the backend receives a full `idle_ttl_ms` grace period after completion
+    /// instead of being reaped immediately.
+    #[tokio::test]
+    async fn touch_resets_idle_clock_after_long_turn() {
+        let (h, _a) = fake_handle();
+        let clock = ActivityClock::new(0);
+        let ctrl = SuspendController::active_with_clock(h, Some(600_000), clock.clone());
+
+        // Turn runs for 12 minutes (> 10 min TTL) while turn_active=true.
+        assert!(!ctrl.suspend_if_idle(720_000, true).await);
+
+        // Turn finishes at t=720_000: reader touches the clock before clearing turn_active.
+        clock.touch(720_000);
+        // Monotonic guard: an older timestamp cannot move last_activity backwards.
+        ctrl.touch(100_000);
+        assert_eq!(ctrl.last_activity(), 720_000);
+
+        // 1 second after completion (and even 9m59.999s after) → must NOT suspend.
+        assert!(!ctrl.suspend_if_idle(721_000, false).await);
+        assert!(!ctrl.suspend_if_idle(1_319_999, false).await);
+        assert!(ctrl.is_active().await);
+
+        // Full 10-minute idle TTL after turn completion → suspends cleanly.
+        assert!(ctrl.suspend_if_idle(1_320_000, false).await);
+        assert!(!ctrl.is_active().await);
+    }
+
+    /// `ensure_awake` uses monotonic `touch()` so an earlier caller timestamp
+    /// (e.g. captured before awaiting `slot.lock()`) can never move
+    /// `last_activity` backwards.
+    #[tokio::test]
+    async fn ensure_awake_never_moves_last_activity_backwards() {
+        let (h, _a) = fake_handle();
+        let ctrl = SuspendController::active(h, Some(100), 1_000);
+        ctrl.ensure_awake(500, || async { panic!("must not wake an Active slot") })
+            .await
+            .unwrap();
+        assert_eq!(ctrl.last_activity(), 1_000);
+        assert!(!ctrl.suspend_if_idle(1_050, false).await);
     }
 }

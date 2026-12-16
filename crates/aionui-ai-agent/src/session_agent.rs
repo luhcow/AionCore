@@ -54,6 +54,48 @@ const PERM_REJECT: &str = "reject";
 /// `thought_level`) all normalize to this one storage key.
 const EFFORT_CONFIG_KEY: &str = "effort";
 
+/// Environment variable configuring F-4 idle subprocess suspension TTL in seconds.
+/// Unset / empty / `"0"` keeps idle suspension disabled (`None`, zero-diff default).
+const SESSION_IDLE_TTL_SECS_ENV: &str = "AIONUI_SESSION_IDLE_TTL_SECS";
+
+/// Parse `AIONUI_SESSION_IDLE_TTL_SECS` into `SessionConfig.idle_ttl_ms`.
+///
+/// - `None` / empty / whitespace / `"0"` → `None` (idle suspension disabled).
+/// - Positive integer seconds → `Some(secs.saturating_mul(1_000))`.
+/// - Negative or non-integer non-empty strings → logs a warning and returns `None`.
+pub(crate) fn parse_session_idle_ttl_ms(raw: Option<&str>) -> Option<i64> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.parse::<i64>() {
+        Ok(0) => None,
+        Ok(secs) if secs > 0 => Some(secs.saturating_mul(1_000)),
+        Ok(secs) => {
+            tracing::warn!(
+                env = SESSION_IDLE_TTL_SECS_ENV,
+                value = secs,
+                "ignoring negative session idle TTL; idle suspension disabled"
+            );
+            None
+        }
+        Err(err) => {
+            tracing::warn!(
+                env = SESSION_IDLE_TTL_SECS_ENV,
+                value = trimmed,
+                error = %err,
+                "ignoring invalid session idle TTL; idle suspension disabled"
+            );
+            None
+        }
+    }
+}
+
+fn resolve_session_idle_ttl_ms() -> Option<i64> {
+    let raw = std::env::var(SESSION_IDLE_TTL_SECS_ENV).ok();
+    parse_session_idle_ttl_ms(raw.as_deref())
+}
+
 /// Resolve the reasoning-effort catalog to surface for the effort picker, mirroring the
 /// backend's `effort_is_supported` current-model precedence: the efforts of the resolved
 /// current model if it can be pinned, else the union across all advertised models (so we
@@ -1955,6 +1997,7 @@ pub async fn build_antigravity_instance(
         resume: matches!(spec, aionui_session::SessionSpec::Resume { .. }),
     };
 
+    let idle_ttl_ms = resolve_session_idle_ttl_ms();
     let mut session_config = SessionConfig {
         cwd: Some(workspace.clone()),
         model,
@@ -1968,9 +2011,18 @@ pub async fn build_antigravity_instance(
         // agy is layer 2, so this carries only the allow-list entries (one
         // `--add-dir` per enabled skill) and never a plugin flag.
         extra_args: skill_delivery.plan.extra_args.clone(),
+        idle_ttl_ms,
         ..Default::default()
     };
     session_config.spawn_env = assemble_spawn_env(&metadata.env, runtime_env);
+    if let Some(idle_ttl_ms) = session_config.idle_ttl_ms {
+        tracing::debug!(
+            conv_id = %conversation_id,
+            backend = "antigravity",
+            idle_ttl_ms,
+            "session idle TTL configured (one-shot backend; no persistent subprocess)"
+        );
+    }
 
     let backend = AntigravityConnection::new(spawner)
         .open_session(spec, session_config)
@@ -2092,15 +2144,25 @@ pub async fn build_antigravity_acp_instance(
         resume: matches!(spec, SessionSpec::Resume { .. }),
     };
 
+    let idle_ttl_ms = resolve_session_idle_ttl_ms();
     let mut session_config = SessionConfig {
         cwd: Some(workspace.clone()),
         model,
         mode,
         init,
         supports_prompt_steer: true,
+        idle_ttl_ms,
         ..Default::default()
     };
     session_config.spawn_env = command_spec.env.clone();
+    if let Some(idle_ttl_ms) = session_config.idle_ttl_ms {
+        tracing::info!(
+            conv_id = %conversation_id,
+            backend = "antigravity-acp",
+            idle_ttl_ms,
+            "session idle suspension enabled"
+        );
+    }
 
     let backend = AcpConnection::new(spawner, command_spec)
         .with_supports_prompt_steer(true)
@@ -2226,6 +2288,7 @@ pub async fn build_session_instance(
         resume: matches!(spec, SessionSpec::Resume { .. }),
     };
 
+    let idle_ttl_ms = resolve_session_idle_ttl_ms();
     let mut session_config = SessionConfig {
         cwd: Some(workspace.clone()),
         model,
@@ -2253,8 +2316,17 @@ pub async fn build_session_instance(
         // flags first and appends these after, with no de-duplication, so the
         // repeated `--add-dir` survives intact (probe-verified).
         extra_args: skill_delivery.plan.extra_args.clone(),
+        idle_ttl_ms,
         ..Default::default()
     };
+    if let Some(idle_ttl_ms) = session_config.idle_ttl_ms {
+        tracing::info!(
+            conv_id = %conversation_id,
+            backend = backend_label,
+            idle_ttl_ms,
+            "session idle suspension enabled"
+        );
+    }
 
     // Ask claude for PLAINTEXT thinking. Current models resolve the thinking
     // display to `omitted`, which streams signature-only thinking blocks whose
@@ -11164,5 +11236,33 @@ mod catalog_writeback_tests {
             assert!(!codex.requires_full_auto_respawn("yolo"));
             assert!(matches!(codex.apply_required_full_auto_mode("yolo").await, Ok(None)));
         }
+    }
+
+    #[test]
+    fn parse_session_idle_ttl_ms_handles_unset_zero_positive_invalid_and_overflow() {
+        // Off by default (unset / empty / zero → None, preserving zero-diff parity).
+        assert_eq!(parse_session_idle_ttl_ms(None), None);
+        assert_eq!(parse_session_idle_ttl_ms(Some("")), None);
+        assert_eq!(parse_session_idle_ttl_ms(Some("   ")), None);
+        assert_eq!(parse_session_idle_ttl_ms(Some("0")), None);
+        assert_eq!(parse_session_idle_ttl_ms(Some(" 0 ")), None);
+
+        // Positive seconds convert to milliseconds.
+        assert_eq!(parse_session_idle_ttl_ms(Some("1")), Some(1_000));
+        assert_eq!(parse_session_idle_ttl_ms(Some("600")), Some(600_000));
+        assert_eq!(parse_session_idle_ttl_ms(Some(" 900 ")), Some(900_000));
+
+        // Negative or non-integer values safely disable idle suspension.
+        assert_eq!(parse_session_idle_ttl_ms(Some("-1")), None);
+        assert_eq!(parse_session_idle_ttl_ms(Some("-600")), None);
+        assert_eq!(parse_session_idle_ttl_ms(Some("abc")), None);
+        assert_eq!(parse_session_idle_ttl_ms(Some("12.5")), None);
+        assert_eq!(parse_session_idle_ttl_ms(Some("10m")), None);
+
+        // Overflow safety: large i64 saturates to i64::MAX without wrapping negative;
+        // values exceeding i64::MAX are rejected cleanly as None.
+        let i64_max = i64::MAX.to_string();
+        assert_eq!(parse_session_idle_ttl_ms(Some(&i64_max)), Some(i64::MAX));
+        assert_eq!(parse_session_idle_ttl_ms(Some("99999999999999999999999")), None);
     }
 }

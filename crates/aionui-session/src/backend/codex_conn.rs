@@ -33,7 +33,7 @@ use tokio::sync::{Mutex, broadcast};
 #[cfg(any(test, feature = "test-support"))]
 use super::codex_title::NoTitleIo;
 use super::codex_title::{SpawnedTitleIo, TitleGen};
-use super::suspend::{ProcHandle, SuspendController, spawn_idle_timer};
+use super::suspend::{ActivityClock, ProcHandle, SuspendController, spawn_idle_timer};
 use super::types::{
     Admission, BackendError, CancelTarget, Command, CommandReceipt, ContentBlock, PendingPermissionView,
     SessionEnvelope, SessionSpec,
@@ -1014,6 +1014,9 @@ struct CodexReaderState {
     /// terminal (TurnResult / Detached). The idle timer reads it so a streaming turn
     /// is never suspended mid-flight.
     turn_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    /// Shared activity clock updated on turn completion BEFORE clearing
+    /// `turn_in_flight`, so idle TTL counts from turn completion.
+    activity: ActivityClock,
     /// First-turn session-title latch. Fired by the reader on a successful turn
     /// terminal; runs on its OWN process (see `codex_title`), so nothing here
     /// touches `thread_binding` / `turn_in_flight` / the R8 `terminated` flag.
@@ -1049,6 +1052,7 @@ fn start_codex_reader(
             state.discovered,
             state.stdin,
             state.turn_in_flight,
+            state.activity,
             state.title_gen,
         )
         .await;
@@ -1259,6 +1263,7 @@ impl CodexSessionBackend {
         let pending_fork = Arc::new(Mutex::new(None));
         let discovered = Arc::new(std::sync::Mutex::new(Discovered::default()));
         let turn_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let activity = ActivityClock::new(aionui_common::now_ms());
         let (event_tx, _) = broadcast::channel(1024);
 
         let (stdin, stdout) = match io.take_stdio().await {
@@ -1285,14 +1290,15 @@ impl CodexSessionBackend {
             discovered: discovered.clone(),
             stdin: stdin.clone(),
             turn_in_flight: turn_in_flight.clone(),
+            activity: activity.clone(),
             title_gen: title_gen.clone(),
         };
         let reader = start_codex_reader(&reader_state, stdout, io.clone());
 
-        let suspend = Arc::new(SuspendController::active(
-            ProcHandle::new(reader, io),
+        let suspend = Arc::new(SuspendController::active_with_clock(
+            ProcHandle::new(reader, io).with_stdin(stdin.clone()),
             idle_ttl_ms,
-            aionui_common::now_ms(),
+            activity,
         ));
         let idle_timer = {
             let tif = turn_in_flight.clone();
@@ -1308,6 +1314,10 @@ impl CodexSessionBackend {
                 aionui_common::now_ms,
                 move || tif.load(std::sync::atomic::Ordering::SeqCst),
                 move || {
+                    tracing::info!(
+                        session_id = %sid,
+                        "codex backend idle-suspended; subprocess reaped"
+                    );
                     let _ = etx.send(SessionEnvelope {
                         session_id: sid.clone(),
                         turn_gen: tgen.load(std::sync::atomic::Ordering::SeqCst),
@@ -1528,6 +1538,12 @@ impl CodexSessionBackend {
             .spawner
             .as_ref()
             .ok_or_else(|| BackendError::Transport("codex wake: no spawner (suspension not enabled)".into()))?;
+        let resume_tid = self.thread_binding.lock().await.clone();
+        tracing::info!(
+            session_id = %self.session_id,
+            has_resume_thread = resume_tid.is_some(),
+            "codex backend waking from idle suspend; respawning subprocess"
+        );
         let args = codex_app_server_args(&self.wake.config.extra_args);
         log_codex_runtime_policy(&self.wake.config.spawn_env);
         let cmd = aionui_common::CommandSpec {
@@ -1554,22 +1570,19 @@ impl CodexSessionBackend {
         *self.active_turn_id.lock().await = None;
         let reader = start_codex_reader(&self.reader_state, stdout, io.clone());
         // Replay the handshake against the bound threadId (resume re-attach). On a
-        // handshake failure, abort the just-started reader so its AgentIo clone
-        // releases and the freshly-spawned child is reaped (kill_on_drop) — else it
-        // leaks (the controller never takes ownership of a failed wake's handle).
-        // A wake NEVER replays a fork: by the time a session can idle-suspend,
-        // its fork completed and `thread_binding` holds the NEW thread — resume
-        // against it (or Fresh if the binding was lost, the pre-fork behavior).
-        let resume_tid = self.thread_binding.lock().await.clone();
+        // handshake failure, abort the just-started reader, clear stdin, and
+        // group-kill the freshly-spawned child so it cannot leak.
         let mode = match resume_tid.as_deref() {
             Some(tid) => HandshakeMode::Resume(tid),
             None => HandshakeMode::Fresh,
         };
         if let Err(e) = self.run_handshake(mode).await {
             reader.abort();
+            *self.stdin.lock().await = None;
+            io.terminate().await;
             return Err(e);
         }
-        Ok(ProcHandle::new(reader, io))
+        Ok(ProcHandle::new(reader, io).with_stdin(self.stdin.clone()))
     }
 }
 
@@ -1599,11 +1612,14 @@ async fn reader_task(
     discovered: Arc<std::sync::Mutex<Discovered>>,
     stdin: Arc<Mutex<Option<aionui_process::BoxedStdin>>>,
     turn_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    activity: ActivityClock,
     title_gen: Arc<TitleGen>,
 ) {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     let Some(stdout) = stdout else {
+        activity.touch(aionui_common::now_ms());
+        turn_in_flight.store(false, Ordering::SeqCst);
         emit(
             &event_tx,
             &session_id,
@@ -1658,6 +1674,7 @@ async fn reader_task(
                         system_error_pending = false;
                         system_error_deadline = None;
                         *active_turn_id.lock().await = None;
+                        activity.touch(aionui_common::now_ms());
                         turn_in_flight.store(false, Ordering::SeqCst);
                         emit(
                             &event_tx,
@@ -1780,8 +1797,9 @@ async fn reader_task(
                                 // Turn ended → clear the active turn id (a stale token
                                 // would make a later steer/interrupt target a dead turn).
                                 *active_turn_id.lock().await = None;
-                                // F-4: turn terminal → clear the turn-active flag so the
-                                // idle timer may suspend the now-idle process.
+                                // F-4: turn terminal → refresh `last_activity` strictly BEFORE
+                                // clearing `turn_in_flight` so idle TTL counts from turn completion.
+                                activity.touch(aionui_common::now_ms());
                                 turn_in_flight.store(false, Ordering::SeqCst);
                                 // First-turn title: every SUCCESSFUL turn fires
                                 // while the latch is armed (an error turn keeps it
@@ -1861,6 +1879,7 @@ async fn reader_task(
                                 system_error_pending = false; // the fatal error IS the rich follow-up
                                 system_error_deadline = None;
                                 *active_turn_id.lock().await = None;
+                                activity.touch(aionui_common::now_ms());
                                 turn_in_flight.store(false, Ordering::SeqCst);
                                 let message = params
                                     .get("error")
@@ -1976,6 +1995,7 @@ async fn reader_task(
                                         if !terminated {
                                             terminated = true;
                                             *active_turn_id.lock().await = None;
+                                            activity.touch(aionui_common::now_ms());
                                             turn_in_flight.store(false, Ordering::SeqCst);
                                             tracing::warn!(
                                                 conversation_id = %session_id,
@@ -2156,7 +2176,8 @@ async fn reader_task(
     }
 
     // F-4: the reader loop ended (process exited / stdout EOF) → the turn (if any)
-    // is terminal. Clear the turn-active flag so the idle timer is unblocked.
+    // is terminal. Touch activity and clear the turn-active flag so the idle timer is unblocked.
+    activity.touch(aionui_common::now_ms());
     turn_in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
 
     // Deferred-systemError flush: the stream ended (EOF) before the rich follow-up
@@ -3885,6 +3906,7 @@ impl SessionBackend for CodexSessionBackend {
     /// holds an `Arc` to this backend.
     async fn terminate(&self) {
         self.suspend.terminate().await;
+        self.turn_in_flight.store(false, Ordering::SeqCst);
     }
 
     async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError> {
@@ -3999,6 +4021,7 @@ impl SessionBackend for CodexSessionBackend {
                     Err(e) => {
                         // The turn never reached the wire — undo the in-flight mark
                         // so a failed dispatch doesn't pin the idle timer awake.
+                        self.suspend.touch(aionui_common::now_ms());
                         self.turn_in_flight.store(false, Ordering::SeqCst);
                         return Err(e);
                     }
@@ -4045,7 +4068,12 @@ impl SessionBackend for CodexSessionBackend {
                     "method": method,
                     "params": params
                 });
-                self.write_frame(frame).await?;
+                if let Err(e) = self.write_frame(frame).await {
+                    self.pending_sends.lock().await.remove(&id);
+                    self.suspend.touch(aionui_common::now_ms());
+                    self.turn_in_flight.store(false, Ordering::SeqCst);
+                    return Err(e);
+                }
                 let cur_gen = self.turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 Ok(CommandReceipt {
                     accepted: true,
