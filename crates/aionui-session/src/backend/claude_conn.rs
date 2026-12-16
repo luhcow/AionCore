@@ -18,7 +18,7 @@ use std::sync::Arc;
 use aionui_process::Spawner;
 use tokio::sync::{Mutex, broadcast};
 
-use super::suspend::{ProcHandle, SuspendController, spawn_idle_timer};
+use super::suspend::{ActivityClock, ProcHandle, SuspendController, spawn_idle_timer};
 use super::types::{
     Admission, BackendError, CancelTarget, Command, CommandReceipt, PendingPermissionView, SessionEnvelope, SessionSpec,
 };
@@ -795,6 +795,9 @@ struct ClaudeReaderState {
     /// turn terminal (TurnResult / Detached). The idle timer reads it so a streaming
     /// turn is never suspended mid-flight (see SuspendController::suspend_if_idle).
     turn_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    /// Shared activity clock updated on turn completion BEFORE clearing
+    /// `turn_in_flight`, so idle TTL counts from turn completion.
+    activity: ActivityClock,
     /// The OBSERVED permission mode (mirror of `ClaudeSessionBackend.current_mode_override`,
     /// shared Arc). The reader reconciles it to claude's authoritative
     /// `set_permission_mode` control_response — success echoes the applied mode
@@ -861,6 +864,7 @@ fn start_claude_reader(
             state.discovered_caps,
             state.want_init_model,
             state.turn_in_flight,
+            state.activity,
             state.current_mode_override,
             state.pending_set_config,
             state.cost_ledger,
@@ -898,6 +902,7 @@ impl ClaudeSessionBackend {
         let discovered_model = Arc::new(std::sync::Mutex::new(None));
         let discovered_caps = Arc::new(std::sync::Mutex::new(DiscoveredCaps::default()));
         let turn_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let activity = ActivityClock::new(aionui_common::now_ms());
         // Shared with the reader so it can reconcile the OBSERVED mode to claude's
         // `set_permission_mode` control_response (the observed-mode track).
         let current_mode_override = Arc::new(std::sync::Mutex::new(None));
@@ -965,6 +970,7 @@ impl ClaudeSessionBackend {
             discovered_caps: discovered_caps.clone(),
             want_init_model,
             turn_in_flight: turn_in_flight.clone(),
+            activity: activity.clone(),
             current_mode_override: current_mode_override.clone(),
             pending_set_config: pending_set_config.clone(),
             cost_ledger,
@@ -978,10 +984,10 @@ impl ClaudeSessionBackend {
         // (the default) → no idle timer, slot stays Active for life (production
         // parity). idle_ttl=Some → spawn the per-backend idle timer, which never
         // suspends while a turn is in flight (turn_in_flight gate).
-        let suspend = Arc::new(SuspendController::active(
-            ProcHandle::new(reader, io),
+        let suspend = Arc::new(SuspendController::active_with_clock(
+            ProcHandle::new(reader, io).with_stdin(stdin.clone()),
             config.idle_ttl_ms,
-            aionui_common::now_ms(),
+            activity,
         ));
         let idle_timer = {
             let tif = turn_in_flight.clone();
@@ -997,6 +1003,10 @@ impl ClaudeSessionBackend {
                 aionui_common::now_ms,
                 move || tif.load(std::sync::atomic::Ordering::SeqCst),
                 move || {
+                    tracing::info!(
+                        session_id = %sid,
+                        "claude backend idle-suspended; subprocess reaped"
+                    );
                     let _ = etx.send(SessionEnvelope {
                         session_id: sid.clone(),
                         turn_gen: tgen.load(std::sync::atomic::Ordering::SeqCst),
@@ -1048,6 +1058,10 @@ impl ClaudeSessionBackend {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        tracing::info!(
+            session_id = %self.session_id,
+            "claude backend waking from idle suspend; respawning subprocess"
+        );
         let legacy_spec = LegacySessionSpec::Resume(resume_sid);
         let io = self
             .adapter
@@ -1075,7 +1089,7 @@ impl ClaudeSessionBackend {
         // is no longer in `wake.extra_args` either. Reads the shared slot, so a
         // mid-session switch is what gets re-applied, not the open-time pick.
         self.apply_desired_model().await;
-        Ok(ProcHandle::new(reader, io))
+        Ok(ProcHandle::new(reader, io).with_stdin(self.stdin.clone()))
     }
 
     /// Wire a user permission answer to claude's blocking `can_use_tool` request
@@ -1647,6 +1661,7 @@ async fn reader_task(
     discovered_caps: Arc<std::sync::Mutex<DiscoveredCaps>>,
     want_init_model: bool,
     turn_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    activity: ActivityClock,
     current_mode_override: Arc<std::sync::Mutex<Option<String>>>,
     pending_set_config: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     cost_ledger: Arc<std::sync::Mutex<CostLedger>>,
@@ -1660,6 +1675,7 @@ async fn reader_task(
     let Some(mut stdout) = stdout else {
         // stdio could not be taken → emit a terminal Detached so nothing hangs.
         // Startup double-take guard: no stderr to attribute → G2 summary None.
+        activity.touch(aionui_common::now_ms());
         turn_in_flight.store(false, Ordering::SeqCst);
         let cur_gen = turn_gen.load(Ordering::SeqCst);
         let _ = event_tx.send(SessionEnvelope {
@@ -1825,9 +1841,11 @@ async fn reader_task(
                 }
                 // F-4: a terminal clears the turn-active flag so the idle
                 // timer may suspend the now-idle process (it was held
-                // resident for the whole turn). Cleared BEFORE the broadcast
-                // so the flag is already false when subscribers react.
+                // resident for the whole turn). Refresh `last_activity`
+                // strictly BEFORE clearing `turn_in_flight` so idle TTL
+                // counts from turn completion, not turn start.
                 if matches!(ev, SessionEvent::TurnResult { .. }) {
+                    activity.touch(aionui_common::now_ms());
                     turn_in_flight.store(false, Ordering::SeqCst);
                     // Spec 2026-08-04 (+retry 2026-08-13): every SUCCESSFUL turn
                     // of a Fresh session fires generate_session_title while the
@@ -2091,7 +2109,8 @@ async fn reader_task(
         process_batch(parser.flush_tail());
     }
 
-    // EOF/exit is terminal too → clear the turn flag (the process is gone).
+    // EOF/exit is terminal too → touch activity and clear the turn flag (the process is gone).
+    activity.touch(aionui_common::now_ms());
     turn_in_flight.store(false, Ordering::SeqCst);
     // A zero-frame hang OR a parse panic leaves the process ALIVE — `wait_for_exit`
     // would block forever, so skip it and report `exit: None` (the reducer maps a
@@ -3057,6 +3076,7 @@ impl SessionBackend for ClaudeSessionBackend {
     /// still holds an `Arc` to this backend.
     async fn terminate(&self) {
         self.suspend.terminate().await;
+        self.turn_in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError> {
@@ -3120,9 +3140,9 @@ impl SessionBackend for ClaudeSessionBackend {
                 self.drain_pending_controls().await?;
                 // F-4: mark the turn in flight so the idle timer won't suspend the
                 // process mid-turn (the reader clears it at the terminal). Set after
-                // a successful wake, before the wire write.
+                // a successful wake, before the wire write; rolled back on write error.
                 self.turn_in_flight.store(true, Ordering::SeqCst);
-                {
+                let write_res: Result<(), BackendError> = async {
                     // first-send-race-500 #2: is this the FIRST send on a process
                     // that has never accepted one? `turn_gen` is bumped only AFTER a
                     // successful delivery (below), so `== 0` ⇔ "no prompt has landed
@@ -3161,7 +3181,14 @@ impl SessionBackend for ClaudeSessionBackend {
                         .deliver_prompt(stdin, &content, metadata.client_msg_id.as_deref())
                         .await
                         .map_err(|e| wrap(e.to_string()))?;
-                } // stdin lock released (microsecond frame-write lock, §5.4)
+                    Ok(())
+                }
+                .await; // stdin lock released (microsecond frame-write lock, §5.4)
+                if let Err(e) = write_res {
+                    self.suspend.touch(aionui_common::now_ms());
+                    self.turn_in_flight.store(false, Ordering::SeqCst);
+                    return Err(e);
+                }
                 tracing::info!(
                     conversation_id = %self.session_id,
                     "claude dispatch(Send): prompt delivered to stdin (awaiting CLI frames)"
